@@ -1,6 +1,6 @@
 ---
 name: sqlite-best-practices
-description: Use when designing or refactoring SQLite-backed applications, schemas, connection setup, STRICT tables, WAL mode, migration handling, reflink backups, app-level locks, and reload-safe web startup behavior.
+description: Use when designing or refactoring SQLite-backed applications, schemas, connection and transaction setup, read/write locking, STRICT tables, WAL mode, migration handling, reflink backups, app-level locks, and reload-safe web startup behavior.
 ---
 
 # SQLite Best Practices
@@ -15,9 +15,22 @@ description: Use when designing or refactoring SQLite-backed applications, schem
 ## Connections
 
 - Configure every SQLite connection with shared pragmas: `PRAGMA journal_mode = WAL` and `PRAGMA foreign_keys = ON`.
+- Prefer autocommit connections when application code owns transaction boundaries. For Python's `sqlite3`, use `isolation_level=None` and issue transaction control explicitly.
 - Keep connection ownership explicit. Request handlers should open and close DB connections per request. Long-running workers may keep one connection for the job lifetime.
 - Use context managers so connections commit/rollback predictably and always close.
 - Keep SQLite connection policy in one helper so normal app connections, worker connections, and migration connections do not drift.
+- Expose distinct helpers for statement-scoped reads, consistent read snapshots, and writes. Avoid an ambiguous `database()` or `transaction()` helper that can silently serve all three roles.
+
+## Transaction Modes
+
+- Statement-scoped reads should use a dedicated autocommit read connection with `PRAGMA query_only = ON`. Every statement still runs inside SQLite's implicit read transaction, which ends when the statement and its cursor are finalized. Do not issue explicit `BEGIN` for independent one-shot queries, and consume or close cursors promptly; this prevents accidental writes without unnecessarily pinning a WAL snapshot.
+- Consistent multi-query reads should use a separate read-transaction helper. Enable `query_only`, issue explicit `BEGIN`, and end the transaction promptly with commit or rollback.
+- Writes should use a dedicated write-transaction helper that issues `BEGIN IMMEDIATE`, commits on success, and rolls back on every exception. Immediate mode reserves the single writer slot at entry and avoids a deferred transaction failing later during a read-to-write upgrade.
+- Keep write transaction bodies short and database-only. Complete network calls, browser automation, model or OCR calls, file operations, sleeps, subprocesses, and expensive computation before `BEGIN IMMEDIATE`.
+- Do not mechanically wrap broad application scopes in `BEGIN IMMEDIATE`. Read and prepare candidates first, then open the write transaction only to revalidate and apply a bounded mutation.
+- Long-running workers may reuse an autocommit connection, but every mutation must still occur inside the write-transaction helper. Reject accidental nested transactions, for example by checking `conn.in_transaction` before beginning.
+- Instrument write helpers to warn when a transaction exceeds the application's short-duration budget.
+- Test the contract: read helpers must reject DML, read snapshots must have explicit and promptly closed transaction boundaries, and write helpers must commit on success and roll back on failure.
 
 ## Migration Coordination
 
