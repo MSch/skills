@@ -24,6 +24,7 @@ function usage() {
   console.log("  get <property> <ref|selector>");
   console.log("  find role <role> <action> [--name <name>]");
   console.log("  list-tabs");
+  console.log("  switch-tab <targetId>");
   console.log("  eval <javascript>");
   console.log("  cdp <Domain.method> [json-params]");
   console.log("  cdp browser <Domain.method> [json-params]");
@@ -258,8 +259,17 @@ async function main() {
     }
     for (const tab of result.tabs) {
       const marker = tab.active ? "*" : " ";
-      console.log(`${marker} ${tab.index}: ${tab.title || "(untitled)"} ${tab.url}`);
+      console.log(`${marker} ${tab.index}: ${tab.targetId} ${tab.title || "(untitled)"} ${tab.url}`);
     }
+    return;
+  }
+
+  if (command === "switch-tab") {
+    if (args.length !== 1 || !args[0].trim()) {
+      throw new Error("Usage: agent-web switch-tab <targetId>");
+    }
+    const result = await callDaemon("switchTab", { targetId: args[0] });
+    console.log(`✓ Switched to ${result.targetId}`);
     return;
   }
 

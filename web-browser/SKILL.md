@@ -146,8 +146,9 @@ printf '%s\n' '{"expression":"document.body.innerText","returnByValue":true}' \
   | ./bin/agent-web cdp Runtime.evaluate -
 ```
 
-Output is raw JSON from CDP. Target-scoped commands may only address tabs owned
-by this caller session.
+Output is raw JSON from CDP. `cdp target` requires the selected target to belong
+to this thread. Raw CDP methods and parameters are otherwise unrestricted;
+browser-scoped calls can access all tabs.
 
 ## Screenshot
 
@@ -166,12 +167,18 @@ Takes a screenshot and returns a temp file path.
 
 ```bash
 ./bin/agent-web list-tabs
+./bin/agent-web switch-tab <targetId>
 ./bin/agent-web close
 ./bin/agent-web close-session
 ```
 
-List this caller session's tabs, close the current tab, or close all tabs owned
-by this caller session.
+`list-tabs` lists this thread's tabs with their target IDs; `*` marks the active
+tab. Use an ID from that list with `switch-tab` to activate it for subsequent
+commands. Switching to another thread's tab is rejected. After switching tabs,
+take a new snapshot before using refs.
+
+`close` closes the current tab; `close-session` closes all tabs owned by this
+thread.
 
 ## Let The User Pick Elements
 

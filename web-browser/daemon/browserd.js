@@ -947,6 +947,20 @@ async function handleRequest(request) {
     return { tabs };
   }
 
+  if (request.method === "switchTab") {
+    const group = groups.get(threadId);
+    const { targetId } = params;
+    if (!group?.targets.has(targetId)) {
+      throw new Error("Target is not owned by this session");
+    }
+    const cdp = await connectExistingChrome();
+    if (!cdp) throw new Error("Browser is not running");
+    await cdp.send("Target.activateTarget", { targetId }, null, 10000);
+    if (group.activeTargetId !== targetId) resetGroupRefs(group);
+    group.activeTargetId = targetId;
+    return { targetId };
+  }
+
   if (request.method === "close") {
     const group = groups.get(threadId);
     const cdp = group ? await connectExistingChrome() : null;
