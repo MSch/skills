@@ -21,3 +21,9 @@ Verify from a Codex thread:
 ```bash
 ./bin/agent-web daemon-status
 ```
+
+## Test
+
+Run `node --test test/*.test.js` from this directory. Integration tests launch
+an isolated daemon and Chrome profile against local fixture pages; they require
+the same Chrome/display environment as normal use.

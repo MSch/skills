@@ -17,6 +17,8 @@ Commands without it fail rather than share a fallback session. Use
 `close-session` when finished; task completion does not automatically close tabs.
 The daemon exits after 10 minutes without commands by default (global, not per thread).
 Examples run from this skill directory; use its absolute path from other directories.
+Inspect before acting, use observed refs/selectors, and verify the resulting state.
+Refresh snapshots after page changes; wait for conditions rather than fixed delays.
 
 ## Navigate
 
@@ -27,7 +29,7 @@ Examples run from this skill directory; use its absolute path from other directo
 
 `open` and `nav` are aliases: reuse the active tab, creating one if needed.
 `--new` creates and selects a new tab. URLs without a scheme default to
-`https://`. Navigation does not wait for page readiness; inspect with `snapshot`.
+`https://`. Navigation does not wait for page readiness; use `wait` then `snapshot`.
 
 ## Snapshot And Actions
 
@@ -43,7 +45,7 @@ Examples run from this skill directory; use its absolute path from other directo
 ./bin/agent-web get text @e1
 ```
 
-`snapshot` prints an accessibility tree with thread-scoped refs (`@e1`). Refresh
+`snapshot` prints an accessibility tree with thread/tab-scoped refs (`@e1`). Refresh
 it after page changes: surviving nodes keep refs, new nodes get refs, and removed
 nodes lose refs. Navigation, URL changes, and tab switches invalidate old refs.
 
@@ -99,14 +101,39 @@ Actions accept snapshot refs or CSS selectors (first match):
 
 `get <property> <ref|selector>` supports `text` (textContent), `value`, `html`
 (outerHTML), `attr:<name>`, or a DOM property name with attribute fallback.
-`fill` replaces the value/text and dispatches input/change events; `""` clears.
-`click` clicks the element's box center; it does not scroll into view or wait
-for actionability. Use `eval`/CDP for scrolling, keyboard input, or other actions.
+`click`, `fill`, and form/keyboard actions scroll into view and wait up to 5s
+for a visible, enabled, unobscured target. `fill` replaces editable text (including
+contenteditable); `""` clears. Native input setters support framework-controlled
+fields. Fill, select, and checkbox actions verify the resulting value/state.
 
 `find role <role> <click|ref> [--name <text>]` takes the first match: exact role
 and substring name, both case-insensitive. `click` acts; `ref` prints the ref.
 Only `click` is interpreted as an action; other action strings also return a
 ref. It reuses cached snapshot refs; refresh `snapshot` after page changes.
+
+## Keyboard, Forms, And Waits
+
+```bash
+./bin/agent-web press "#search" Enter
+./bin/agent-web press @e3 Control+a
+./bin/agent-web select "#country" AT
+./bin/agent-web check "#agree"       # uncheck to clear
+./bin/agent-web wait "#results" --state visible --timeout 10000
+./bin/agent-web wait ".spinner" --state hidden
+./bin/agent-web wait-url 'https://example.com/results*'
+```
+
+`press` focuses the element. Keys: letters/digits, Enter, Tab, Escape, Backspace,
+Delete, Space, arrows, Home/End, PageUp/PageDown; combine with
+Control/Ctrl, Alt, Meta, Shift using `+`. Use CDP for other keys.
+`select` chooses one native option by value (including in multi-selects).
+`check`/`uncheck` are idempotent and support native checkboxes.
+
+Waits default to 10s; `--timeout <ms>` accepts 0–300000 (0 checks once).
+Visible means a nonempty layout box without hidden/collapsed visibility; hidden
+also accepts a missing/detached element. Prefer CSS selectors for elements that
+will appear/disappear; unknown/stale refs fail. `wait-url` matches the full URL
+with `*` wildcards; other characters are literal. Timeouts fail explicitly.
 
 ## Evaluate JavaScript
 
@@ -189,6 +216,12 @@ take a new snapshot before using refs.
 
 `close` closes the current tab; `close-session` closes all tabs owned by this
 thread.
+
+Append `--tab <targetId>` to page commands (navigation, snapshots, actions, waits,
+eval, screenshots, picking, cookie dismissal, close, or active-tab CDP) to target
+an owned tab without changing the default active tab. Refs belong to that tab's
+snapshot; use the same `--tab` for subsequent ref actions. Not supported with
+`--new`, `cdp browser`, `cdp target`, or session/tab-management commands.
 
 ## Let The User Pick Elements
 

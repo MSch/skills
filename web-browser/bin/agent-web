@@ -3,15 +3,20 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { callDaemon } from "../lib/daemon-rpc.js";
+import { callDaemon as sendDaemon } from "../lib/daemon-rpc.js";
 import {
   COOKIE_DISMISS_SCRIPT,
   IFRAME_DISMISS_SCRIPT,
   PICK_SCRIPT,
 } from "../lib/page-scripts.js";
 
+let selectedTab;
+function callDaemon(method, params = {}, options = {}) {
+  return sendDaemon(method, { ...params, ...(selectedTab ? { tab: selectedTab } : {}) }, options);
+}
+
 function usage() {
-  console.log("Usage: agent-web <command> [args]");
+  console.log("Usage: agent-web <command> [args] [--tab <targetId>]");
   console.log("");
   console.log("Commands:");
   console.log("  open <url> [--new]");
@@ -21,6 +26,11 @@ function usage() {
   console.log("           [--within <ref|selector>]");
   console.log("  click <ref|selector>");
   console.log("  fill <ref|selector> <value>");
+  console.log("  press <ref|selector> <key|modifier+key>");
+  console.log("  select <ref|selector> <value>");
+  console.log("  check|uncheck <ref|selector>");
+  console.log("  wait <ref|selector> --state visible|hidden [--timeout <ms>]");
+  console.log("  wait-url <pattern> [--timeout <ms>]");
   console.log("  get <property> <ref|selector>");
   console.log("  find role <role> <action> [--name <name>]");
   console.log("  list-tabs");
@@ -129,6 +139,13 @@ function parseSnapshotArgs(args) {
 
 async function main() {
   const [command, ...args] = process.argv.slice(2);
+  const tabIndex = args.indexOf("--tab");
+  if (tabIndex !== -1) {
+    selectedTab = args[tabIndex + 1];
+    if (!selectedTab || selectedTab.startsWith("--")) throw new Error("--tab requires a target ID");
+    args.splice(tabIndex, 2);
+    if (args.includes("--tab")) throw new Error("--tab may only be specified once");
+  }
 
   if (!command || command === "--help" || command === "-h") {
     usage();
@@ -220,6 +237,38 @@ async function main() {
     const value = valueParts.join(" ");
     await callDaemon("fill", { locator, value }, { timeout: 30000 });
     console.log(`✓ Filled ${locator}`);
+    return;
+  }
+
+  if (["press", "select", "check", "uncheck"].includes(command)) {
+    const expected = command === "press" || command === "select" ? 2 : 1;
+    if (args.length !== expected || !args[0]) throw new Error(`Usage: agent-web ${command} <ref|selector>${expected === 2 ? " <value>" : ""}`);
+    await callDaemon(command, { locator: args[0], key: args[1], value: args[1] });
+    console.log(`✓ ${command}`);
+    return;
+  }
+
+  if (command === "wait" || command === "wait-url") {
+    const [subject, ...flags] = args;
+    if (!subject || subject.startsWith("--")) throw new Error(`${command} requires a selector/ref or URL pattern`);
+    let state;
+    let timeout = 10000;
+    const seen = new Set();
+    for (let i = 0; i < flags.length; i += 2) {
+      const flag = flags[i];
+      const value = flags[i + 1];
+      if (!value || seen.has(flag)) throw new Error(`Missing or duplicate option: ${flag}`);
+      seen.add(flag);
+      if (flag === "--state" && command === "wait") state = value;
+      else if (flag === "--timeout") timeout = parseNonNegativeInteger(value, flag);
+      else throw new Error(`Unknown option: ${flag}`);
+    }
+    if (timeout > 300000) throw new Error("--timeout must be at most 300000ms");
+    if (command === "wait" && !["visible", "hidden"].includes(state)) throw new Error("--state must be visible or hidden");
+    await callDaemon(command === "wait" ? "wait" : "waitUrl", {
+      locator: subject, pattern: subject, state, timeout,
+    }, { timeout: timeout + 15000 });
+    console.log(`✓ ${command} satisfied`);
     return;
   }
 

@@ -14,6 +14,10 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { connect as connectChrome } from "../lib/chrome-cdp.js";
+import {
+  elementCall, elementVisible, isMissingElement, poll,
+  clickElement, fillElement, pressElement, selectElement, checkElement,
+} from "../lib/interactions.js";
 import { collectFrames } from "../lib/page-scripts.js";
 
 const DEBUG = process.env.DEBUG === "1";
@@ -37,6 +41,10 @@ const targetOwners = new Map();
 const attachedSessions = new Map();
 
 function resetGroupRefs(group) {
+  if (group.tabStates) {
+    for (const state of group.tabStates.values()) resetGroupRefs(state);
+    return;
+  }
   group.refs.clear();
   group.nextRef = 1;
   group.refContext = null;
@@ -50,6 +58,7 @@ function clearBrowserState() {
   attachedSessions.clear();
   for (const group of groups.values()) {
     group.targets.clear();
+    group.tabStates.clear();
     group.activeTargetId = null;
     resetGroupRefs(group);
   }
@@ -312,6 +321,7 @@ async function ensureChrome() {
         const group = groups.get(groupId);
         if (!group) return;
         group.targets.delete(params.targetId);
+        group.tabStates.delete(params.targetId);
         if (group.activeTargetId === params.targetId) {
           group.activeTargetId = Array.from(group.targets).at(-1) || null;
         }
@@ -339,12 +349,24 @@ function getGroup(groupId) {
       id: groupId,
       targets: new Set(),
       activeTargetId: null,
+      tabStates: new Map(),
+    });
+  }
+  return groups.get(groupId);
+}
+
+function getTabState(owner, targetId) {
+  if (!owner.tabStates.has(targetId)) {
+    owner.tabStates.set(targetId, {
+      id: owner.id,
+      targets: owner.targets,
+      activeTargetId: targetId,
       refs: new Map(),
       nextRef: 1,
       refContext: null,
     });
   }
-  return groups.get(groupId);
+  return owner.tabStates.get(targetId);
 }
 
 async function closeGroupTargets(groupId, reason) {
@@ -769,6 +791,7 @@ async function objectIdForLocator(cdp, sessionId, group, locator) {
     sessionId,
     10000,
   );
+  if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
   if (!result.result?.objectId) throw new Error(`No element matches selector: ${locator}`);
   return result.result.objectId;
 }
@@ -791,56 +814,11 @@ async function backendNodeIdForLocator(cdp, sessionId, group, locator) {
 }
 
 async function clickLocator(cdp, sessionId, group, locator) {
-  const backendNodeId = await backendNodeIdForLocator(cdp, sessionId, group, locator);
-  const { model } = await cdp.send("DOM.getBoxModel", { backendNodeId }, sessionId, 10000);
-  if (!model?.content?.length) throw new Error(`Element has no clickable box: ${locator}`);
-  const xs = [model.content[0], model.content[2], model.content[4], model.content[6]];
-  const ys = [model.content[1], model.content[3], model.content[5], model.content[7]];
-  const x = (Math.min(...xs) + Math.max(...xs)) / 2;
-  const y = (Math.min(...ys) + Math.max(...ys)) / 2;
-
-  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId, 10000);
-  await cdp.send(
-    "Input.dispatchMouseEvent",
-    { type: "mousePressed", x, y, button: "left", clickCount: 1 },
-    sessionId,
-    10000,
-  );
-  await cdp.send(
-    "Input.dispatchMouseEvent",
-    { type: "mouseReleased", x, y, button: "left", clickCount: 1 },
-    sessionId,
-    10000,
-  );
+  return clickElement(cdp, sessionId, () => objectIdForLocator(cdp, sessionId, group, locator));
 }
 
 async function fillLocator(cdp, sessionId, group, locator, value) {
-  const objectId = await objectIdForLocator(cdp, sessionId, group, locator);
-  const result = await cdp.send(
-    "Runtime.callFunctionOn",
-    {
-      objectId,
-      arguments: [{ value }],
-      functionDeclaration: `function(value) {
-        const el = this;
-        el.focus();
-        if ("value" in el) {
-          el.value = value;
-        } else {
-          el.textContent = value;
-        }
-        el.dispatchEvent(new InputEvent("input", { bubbles: true, data: value, inputType: "insertText" }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-      }`,
-    },
-    sessionId,
-    10000,
-  );
-  if (result.exceptionDetails) {
-    throw new Error(
-      result.exceptionDetails.exception?.description || result.exceptionDetails.text,
-    );
-  }
+  return fillElement(cdp, sessionId, () => objectIdForLocator(cdp, sessionId, group, locator), value);
 }
 
 async function getLocator(cdp, sessionId, group, locator, property) {
@@ -899,6 +877,20 @@ async function handleRequest(request) {
     throw new Error("threadId is required");
   }
   const params = request.params || {};
+  const tabMethods = new Set([
+    "nav", "snapshot", "click", "fill", "get", "find", "eval", "rawCdp",
+    "screenshot", "pick", "dismissCookies", "close", "press", "select",
+    "check", "uncheck", "wait", "waitUrl",
+  ]);
+  if (params.tab !== undefined) {
+    if (!tabMethods.has(request.method) || params.newTab ||
+        (request.method === "rawCdp" && params.scope !== "active")) {
+      throw new Error("--tab is not supported for this operation");
+    }
+    if (typeof params.tab !== "string" || !groups.get(threadId)?.targets.has(params.tab)) {
+      throw new Error("Target is not owned by this session");
+    }
+  }
 
   if (request.method === "daemonStatus") {
     return {
@@ -965,11 +957,12 @@ async function handleRequest(request) {
     const group = groups.get(threadId);
     const cdp = group ? await connectExistingChrome() : null;
     if (!group || !cdp) return { closed: false };
-    const targetId = await getActiveTarget(cdp, group, { create: false });
+    const targetId = params.tab || await getActiveTarget(cdp, group, { create: false });
     if (!targetId) return { closed: false };
     await cdp.send("Target.closeTarget", { targetId }, null, 10000);
     targetOwners.delete(targetId);
     group.targets.delete(targetId);
+    group.tabStates.delete(targetId);
     if (group.activeTargetId === targetId) {
       group.activeTargetId = Array.from(group.targets).at(-1) || null;
     }
@@ -987,26 +980,85 @@ async function handleRequest(request) {
     return { closed };
   }
 
-  const group = getGroup(threadId);
+  const owner = getGroup(threadId);
   const cdp = await ensureChrome();
 
   if (request.method === "newTab") {
-    const targetId = await createTab(cdp, group, params.url || "about:blank");
+    const targetId = await createTab(cdp, owner, params.url || "about:blank");
     await closeStartupTabs(cdp);
     return { targetId };
   }
 
   if (request.method === "nav") {
     const targetId = params.newTab
-      ? await createTab(cdp, group)
-      : await getActiveTarget(cdp, group);
+      ? await createTab(cdp, owner)
+      : params.tab || await getActiveTarget(cdp, owner);
     await closeStartupTabs(cdp);
     await withSession(cdp, targetId, async (sessionId) => {
       await cdp.navigate(sessionId, params.url, 30000);
     });
-    group.activeTargetId = targetId;
-    resetGroupRefs(group);
+    resetGroupRefs(getTabState(owner, targetId));
     return { targetId, url: params.url, newTab: !!params.newTab };
+  }
+
+  if (request.method === "rawCdp") {
+    const cdpParams = params.params || {};
+    if (!params.method || typeof params.method !== "string") {
+      throw new Error("CDP method is required");
+    }
+    if (typeof cdpParams !== "object" || Array.isArray(cdpParams)) {
+      throw new Error("CDP params must be a JSON object");
+    }
+
+    if (params.scope === "browser") {
+      return { result: await cdp.send(params.method, cdpParams, null, params.timeout || 30000) };
+    }
+  }
+
+  if (request.method === "rawCdp" && params.scope === "target" && !owner.targets.has(params.targetId)) {
+    throw new Error("Target is not owned by this session");
+  }
+  const selectedTarget = params.tab ||
+    (request.method === "rawCdp" && params.scope === "target" ? params.targetId : null) ||
+    await getActiveTarget(cdp, owner);
+  const group = getTabState(owner, selectedTarget);
+
+  if (["press", "select", "check", "uncheck", "wait", "waitUrl"].includes(request.method)) {
+    await withSession(cdp, selectedTarget, async (sessionId) => {
+      const resolve = () => objectIdForLocator(cdp, sessionId, group, params.locator);
+      if (request.method === "press") return pressElement(cdp, sessionId, resolve, params.key);
+      if (request.method === "select") return selectElement(cdp, sessionId, resolve, params.value);
+      if (request.method === "check" || request.method === "uncheck") {
+        return checkElement(cdp, sessionId, resolve, request.method === "check");
+      }
+      const timeout = params.timeout ?? 10000;
+      if (!Number.isInteger(timeout) || timeout < 0 || timeout > 300000) {
+        throw new Error("Timeout must be an integer between 0 and 300000ms");
+      }
+      if (request.method === "waitUrl") {
+        if (typeof params.pattern !== "string" || !params.pattern) throw new Error("URL pattern is required");
+        // Full URL match; only '*' has wildcard meaning.
+        const escaped = params.pattern.split("*").map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        const pattern = new RegExp(`^${escaped.join(".*")}$`);
+        await poll(async () => {
+          const { targetInfo } = await cdp.send("Target.getTargetInfo", { targetId: selectedTarget });
+          return pattern.test(targetInfo.url);
+        }, timeout, `URL ${params.pattern}`);
+      } else {
+        if (!["visible", "hidden"].includes(params.state)) throw new Error("State must be visible or hidden");
+        await poll(async () => {
+          let visible;
+          try {
+            visible = await elementCall(cdp, sessionId, await resolve(), elementVisible);
+          } catch (error) {
+            if (!isMissingElement(error)) throw error;
+            visible = false;
+          }
+          return params.state === "visible" ? visible : !visible;
+        }, timeout, `${params.locator} to be ${params.state}`);
+      }
+    });
+    return { ok: true };
   }
 
   if (request.method === "snapshot") {
@@ -1081,17 +1133,6 @@ async function handleRequest(request) {
 
   if (request.method === "rawCdp") {
     const cdpParams = params.params || {};
-    if (!params.method || typeof params.method !== "string") {
-      throw new Error("CDP method is required");
-    }
-    if (typeof cdpParams !== "object" || Array.isArray(cdpParams)) {
-      throw new Error("CDP params must be a JSON object");
-    }
-
-    if (params.scope === "browser") {
-      return { result: await cdp.send(params.method, cdpParams, null, params.timeout || 30000) };
-    }
-
     const targetId =
       params.scope === "target"
         ? params.targetId
