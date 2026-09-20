@@ -421,7 +421,6 @@ async function createTab(cdp, group, url = "about:blank") {
   targetOwners.set(targetId, group.id);
   group.targets.add(targetId);
   group.activeTargetId = targetId;
-  resetGroupRefs(group);
   return targetId;
 }
 

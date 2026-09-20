@@ -1,0 +1,62 @@
+import assert from "node:assert/strict";
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { createServer as createSocketServer } from "node:net";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+
+const exec = promisify(execFile);
+const root = fileURLToPath(new URL("..", import.meta.url));
+async function listen(server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server.address().port;
+}
+
+export async function withBrowser(fixture, run) {
+  const temp = await mkdtemp(join(tmpdir(), "agent-web-test-"));
+  const http = createServer((request, response) => response.end(fixture));
+  const port = await listen(http);
+  const reservation = createSocketServer();
+  const chromePort = await listen(reservation);
+  await new Promise(resolve => reservation.close(resolve));
+  const env = {
+    ...process.env,
+    AGENT_WEB_SOCKET: join(temp, "browser.sock"),
+    AGENT_WEB_PROFILE_DIR: join(temp, "profile"),
+    AGENT_WEB_CHROME_CDP_PORT: String(chromePort),
+    AGENT_WEB_IDLE_TIMEOUT_MS: "0",
+  };
+  delete env.LISTEN_FDS;
+  const daemon = spawn(process.execPath, ["daemon/browserd.js"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  let daemonLog = "";
+  daemon.stderr.on("data", data => daemonLog += data);
+  const daemonExit = once(daemon, "exit");
+  async function cli(thread, ...args) {
+    const result = await exec(process.execPath, ["bin/agent-web", ...args], {
+      cwd: root, env: { ...env, CODEX_THREAD_ID: thread }, timeout: 25000,
+    });
+    return result.stdout.trim();
+  }
+  const a = (...args) => cli("test-a", ...args);
+  const b = (...args) => cli("test-b", ...args);
+  const url = `http://127.0.0.1:${port}/`;
+  try {
+    let ready = false;
+    for (let i = 0; i < 50; i++) {
+      try { await a("status"); ready = true; break; }
+      catch { await new Promise(resolve => setTimeout(resolve, 50)); }
+    }
+    assert.ok(ready, daemonLog);
+    await run({ a, b, url });
+  } finally {
+    daemon.kill("SIGTERM");
+    await daemonExit;
+    await new Promise(resolve => http.close(resolve));
+    await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}

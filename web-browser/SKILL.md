@@ -125,7 +125,8 @@ ref. It reuses cached snapshot refs; refresh `snapshot` after page changes.
 
 `press` focuses the element. Keys: letters/digits, Enter, Tab, Escape, Backspace,
 Delete, Space, arrows, Home/End, PageUp/PageDown; combine with
-Control/Ctrl, Alt, Meta, Shift using `+`. Use CDP for other keys.
+Control/Ctrl, Alt, Meta, Shift using `+` (Shift+digits uses US punctuation).
+Use CDP for other keys.
 `select` chooses one native option by value (including in multi-selects).
 `check`/`uncheck` are idempotent and support native checkboxes.
 
@@ -220,7 +221,8 @@ thread.
 Append `--tab <targetId>` to page commands (navigation, snapshots, actions, waits,
 eval, screenshots, picking, cookie dismissal, close, or active-tab CDP) to target
 an owned tab without changing the default active tab. Refs belong to that tab's
-snapshot; use the same `--tab` for subsequent ref actions. Not supported with
+snapshot; use the same `--tab` for subsequent ref actions. Opening another tab
+preserves these refs. Not supported with
 `--new`, `cdp browser`, `cdp target`, or session/tab-management commands.
 
 ## Let The User Pick Elements

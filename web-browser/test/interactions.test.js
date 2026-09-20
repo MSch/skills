@@ -1,18 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { spawn, execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createServer } from "node:http";
-import { createServer as createSocketServer } from "node:net";
-import { once } from "node:events";
-import { fileURLToPath } from "node:url";
 import { keyDescription } from "../lib/interactions.js";
+import { withBrowser } from "./browser-fixture.js";
 
-const exec = promisify(execFile);
-const root = fileURLToPath(new URL("..", import.meta.url));
 const fixture = `<!doctype html><meta charset="utf-8">
 <style>body {margin:20px} #cover {position:fixed;inset:0;background:white;z-index:10} #far {margin-top:1500px}</style>
 <input id="text"><input id="readonly" readonly><input id="box" type="checkbox">
@@ -36,12 +26,6 @@ input.addEventListener('input', () => {
 input.addEventListener('keydown', e => { window.lastKey = e.key; window.ctrl = e.ctrlKey; });
 </script>`;
 
-async function listen(server) {
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  return server.address().port;
-}
-
 test("keyboard chord validation", () => {
   assert.equal(keyDescription("Control+a").modifiers, 2);
   assert.equal(keyDescription("Shift+a").text, "A");
@@ -51,40 +35,8 @@ test("keyboard chord validation", () => {
 });
 
 test("browser interactions and thread/tab isolation", { timeout: 90000 }, async () => {
-  const temp = await mkdtemp(join(tmpdir(), "agent-web-test-"));
-  const http = createServer((request, response) => response.end(fixture));
-  const port = await listen(http);
-  const reservation = createSocketServer();
-  const chromePort = await listen(reservation);
-  await new Promise(resolve => reservation.close(resolve));
-  const env = {
-    ...process.env,
-    AGENT_WEB_SOCKET: join(temp, "browser.sock"),
-    AGENT_WEB_PROFILE_DIR: join(temp, "profile"),
-    AGENT_WEB_CHROME_CDP_PORT: String(chromePort),
-    AGENT_WEB_IDLE_TIMEOUT_MS: "0",
-  };
-  delete env.LISTEN_FDS;
-  const daemon = spawn(process.execPath, ["daemon/browserd.js"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
-  let daemonLog = "";
-  daemon.stderr.on("data", data => daemonLog += data);
-  const daemonExit = once(daemon, "exit");
-  async function cli(thread, ...args) {
-    const result = await exec(process.execPath, ["bin/agent-web", ...args], {
-      cwd: root, env: { ...env, CODEX_THREAD_ID: thread }, timeout: 25000,
-    });
-    return result.stdout.trim();
-  }
-  const a = (...args) => cli("test-a", ...args);
-  const b = (...args) => cli("test-b", ...args);
-  const url = `http://127.0.0.1:${port}/`;
-  try {
-    let ready = false;
-    for (let i = 0; i < 50; i++) {
-      try { await a("status"); ready = true; break; }
-      catch { await new Promise(resolve => setTimeout(resolve, 50)); }
-    }
-    assert.ok(ready, daemonLog);
+  await withBrowser(fixture, async ({ a, b, url }) => {
+
     await a("cdp", "browser", "Browser.getVersion");
     assert.equal(await a("list-tabs"), "No tabs");
     await a("nav", url);
@@ -162,10 +114,5 @@ test("browser interactions and thread/tab isolation", { timeout: 90000 }, async 
     await a("close-session");
     assert.match(await b("status"), /tabs: 1/);
     await b("close-session");
-  } finally {
-    daemon.kill("SIGTERM");
-    await daemonExit;
-    await new Promise(resolve => http.close(resolve));
-    await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  }
+  });
 });

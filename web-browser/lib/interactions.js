@@ -36,7 +36,7 @@ export function elementVisible() {
   return this.isConnected && style.visibility !== "hidden" && style.visibility !== "collapse" && box.width > 0 && box.height > 0;
 }
 
-export async function prepareElement(cdp, sessionId, resolve, { editable = false } = {}) {
+export async function prepareElement(cdp, sessionId, resolve, { editable = false, timeout = 5000 } = {}) {
   let prepared;
   await poll(async () => {
     try {
@@ -69,13 +69,23 @@ export async function prepareElement(cdp, sessionId, resolve, { editable = false
       if (isMissingElement(error)) return error.message;
       throw error;
     }
-  }, 5000, "an actionable element");
+  }, timeout, "an actionable element");
   return prepared;
 }
 
 export async function clickElement(cdp, sessionId, resolve) {
-  const { x, y } = await prepareElement(cdp, sessionId, resolve);
-  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId);
+  const deadline = Date.now() + 5000;
+  const remaining = () => Math.max(0, deadline - Date.now());
+  let point = await prepareElement(cdp, sessionId, resolve, { timeout: remaining() });
+  // Hover can move the target or reveal an overlay. Recheck before pressing.
+  await poll(async () => {
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y }, sessionId);
+    const next = await prepareElement(cdp, sessionId, resolve, { timeout: remaining() });
+    const unchanged = next.x === point.x && next.y === point.y;
+    point = next;
+    return unchanged;
+  }, remaining(), "a stable click target after hover");
+  const { x, y } = point;
   await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 }, sessionId);
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 }, sessionId);
 }
@@ -121,7 +131,10 @@ export function keyDescription(chord) {
   }
   if (!definition) throw new Error(`Unsupported key: ${name}`);
   const [code, windowsVirtualKeyCode, text] = definition;
-  const key = name === "Space" ? " " : name.length === 1 && (modifiers & 8) ? name.toUpperCase() : name;
+  let key = name === "Space" ? " " : name;
+  if (name.length === 1 && (modifiers & 8)) {
+    key = /\d/.test(name) ? ")!@#$%^&*("[Number(name)] : name.toUpperCase();
+  }
   return { key, code, windowsVirtualKeyCode, modifiers, ...(text && !(modifiers & 7) ? { text: key === "Enter" ? "\r" : key } : {}) };
 }
 
