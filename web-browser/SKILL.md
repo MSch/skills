@@ -15,19 +15,19 @@ Install notes are in `README.md`.
 thread, including each subagent, has its own tabs, active tab, and snapshot refs.
 Commands without it fail rather than share a fallback session. Use
 `close-session` when finished; task completion does not automatically close tabs.
-The daemon retains its existing global idle timeout.
+The daemon exits after 10 minutes without commands by default (global, not per thread).
+Examples run from this skill directory; use its absolute path from other directories.
 
 ## Navigate
 
 ```bash
-./bin/agent-web open example.com
-./bin/agent-web nav https://example.com
 ./bin/agent-web nav example.com
 ./bin/agent-web nav https://example.com --new
 ```
 
-Navigate the caller group's current tab or open a new tab. URLs without a
-scheme default to `https://`.
+`open` and `nav` are aliases: reuse the active tab, creating one if needed.
+`--new` creates and selects a new tab. URLs without a scheme default to
+`https://`. Navigation does not wait for page readiness; inspect with `snapshot`.
 
 ## Snapshot And Actions
 
@@ -43,12 +43,9 @@ scheme default to `https://`.
 ./bin/agent-web get text @e1
 ```
 
-`snapshot` prints an accessibility tree with refs. Refs are scoped to this caller
-session. Each snapshot refreshes the live ref map, keeps refs stable for
-surviving backend DOM nodes, allocates new refs for new nodes, and drops refs
-for nodes that no longer exist. Navigating to a different document, changing
-the active page URL, or switching tabs invalidates the previous ref map; take a
-new snapshot before using refs on the new page.
+`snapshot` prints an accessibility tree with thread-scoped refs (`@e1`). Refresh
+it after page changes: surviving nodes keep refs, new nodes get refs, and removed
+nodes lose refs. Navigation, URL changes, and tab switches invalidate old refs.
 
 Snapshot output can be filtered when pages produce long accessibility trees:
 
@@ -60,8 +57,9 @@ Snapshot output can be filtered when pages produce long accessibility trees:
 ```
 
 `--role <role>` matches an exact accessibility role, case-insensitively.
-`--name <text>` matches accessible names. `--text <text>` matches the role plus
-accessible name. `--limit <n>` limits matched entries before context expansion.
+`--name <text>` matches accessible names; `--text <text>` matches role plus
+name. Both use case-insensitive substring matching; filters combine.
+`--limit <n>` limits matched entries before context expansion.
 
 Preset filters are role groups:
 
@@ -86,29 +84,41 @@ existing ref or CSS selector:
 ./bin/agent-web snapshot --within "#settings-modal" --interactive
 ```
 
-Filtered snapshots still reconcile the full ref map for the caller session
-before printing. Printed refs may skip numbers because hidden nodes also keep
-their refs, and hidden refs from the same snapshot can still be used by later
-`click`, `fill`, `get`, and `find` commands.
+Filters affect output, not the full ref map. Omitted entries retain usable refs,
+so printed ref numbers may have gaps.
 
-Selectors are also supported:
+Actions accept snapshot refs or CSS selectors (first match):
 
 ```bash
 ./bin/agent-web click "#submit"
 ./bin/agent-web fill "#email" "test@example.com"
-./bin/agent-web get value "#email"
+./bin/agent-web get attr:href "a.download"
 ./bin/agent-web find role button click --name "Submit"
+./bin/agent-web find role textbox ref --name "Email"
 ```
+
+`get <property> <ref|selector>` supports `text` (textContent), `value`, `html`
+(outerHTML), `attr:<name>`, or a DOM property name with attribute fallback.
+`fill` replaces the value/text and dispatches input/change events; `""` clears.
+`click` clicks the element's box center; it does not scroll into view or wait
+for actionability. Use `eval`/CDP for scrolling, keyboard input, or other actions.
+
+`find role <role> <click|ref> [--name <text>]` takes the first match: exact role
+and substring name, both case-insensitive. `click` acts; `ref` prints the ref.
+Only `click` is interpreted as an action; other action strings also return a
+ref. It reuses cached snapshot refs; refresh `snapshot` after page changes.
 
 ## Evaluate JavaScript
 
 ```bash
 ./bin/agent-web eval 'document.title'
-./bin/agent-web eval 'document.querySelectorAll("a").length'
-./bin/agent-web eval 'JSON.stringify(Array.from(document.querySelectorAll("a")).map(a => ({ text: a.textContent.trim(), href: a.href })).filter(link => !link.href.startsWith("https://")))'
+./bin/agent-web eval 'JSON.stringify([...document.links].map(a => ({text: a.textContent, href: a.href})))'
 ```
 
-Execute JavaScript in active tab (async context). Be careful with string escaping, best to use single quotes.
+Evaluates an expression in the active tab; supports `await` and page mutations.
+For statements, use an async IIFE: `(async () => { /* ... */ return value; })()`.
+Use shell single quotes. Output is human-formatted; return `JSON.stringify(...)`
+for structured data, especially arrays of primitives or nested objects.
 
 ## Raw CDP
 
@@ -119,7 +129,7 @@ Execute JavaScript in active tab (async context). Be careful with string escapin
 ```
 
 Send a raw Chrome DevTools Protocol command. By default, commands run against
-this caller session's active tab:
+this thread's active tab:
 
 ```bash
 ./bin/agent-web cdp Runtime.evaluate '{"expression":"document.title","returnByValue":true}'
@@ -132,7 +142,7 @@ Use `browser` for browser-level CDP commands:
 ./bin/agent-web cdp browser Browser.getVersion
 ```
 
-Use `target` to send a command to a specific tab owned by this caller session:
+Use `target` to send a command to a specific tab owned by this thread:
 
 ```bash
 ./bin/agent-web list-tabs
@@ -158,7 +168,7 @@ browser-scoped calls can access all tabs.
 ./bin/agent-web screenshot --full-page
 ```
 
-Takes a screenshot and returns a temp file path.
+Writes a PNG and prints its path; uses a temporary file if no path is supplied.
 
 - Default: current viewport
 - `--full-page`: captures full document height
@@ -186,7 +196,9 @@ thread.
 ./bin/agent-web pick "Click the submit button"
 ```
 
-Interactive element picker. Click to select, Cmd/Ctrl+Click for multi-select, Enter to finish.
+Waits for user selection (up to 5 minutes). Click finishes a single selection;
+Cmd/Ctrl+click adds selections, Enter finishes, Esc cancels. Prints element
+metadata (tag, id, class, text, HTML, ancestry), not snapshot refs.
 
 ## Dismiss Cookie Dialogs
 
@@ -195,12 +207,8 @@ Interactive element picker. Click to select, Cmd/Ctrl+Click for multi-select, En
 ./bin/agent-web dismiss-cookies --reject # Reject cookies (where possible)
 ```
 
-Automatically dismisses EU cookie consent dialogs.
-
-Run after navigating to a page:
-```bash
-./bin/agent-web nav https://example.com && ./bin/agent-web dismiss-cookies
-```
+Best-effort cookie dialog handling, including iframe attempts. Accepts by
+default; `--reject` tries rejection. Reports what it clicked or that none was found.
 
 ## Status
 
@@ -209,5 +217,5 @@ Run after navigating to a page:
 ./bin/agent-web daemon-status
 ```
 
-Checks that the daemon is working and reports how many tabs this caller session owns.
-Use `daemon-status` for detailed daemon diagnostics.
+`status` reports this thread ID, tab count, and active URL. `daemon-status`
+reports Chrome connectivity/profile/port and all tracked thread sessions.
