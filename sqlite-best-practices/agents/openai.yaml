@@ -1,4 +1,4 @@
 interface:
   display_name: "SQLite Best Practices"
-  short_description: "SQLite schema and migration patterns"
-  default_prompt: "Review this SQLite-backed app and improve its schema, connection setup, and migration flow using the SQLite best-practices pattern."
+  short_description: "SQLite transaction, schema, and migration patterns"
+  default_prompt: "Use $sqlite-best-practices to implement the SQLite connection, transaction, migration, and backup contracts in this app's existing stack."

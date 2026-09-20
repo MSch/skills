@@ -1,87 +1,85 @@
 ---
 name: sqlite-best-practices
-description: Use when designing or refactoring SQLite-backed applications, schemas, connection and transaction setup, read/write locking, STRICT tables, WAL mode, migration handling, reflink backups, app-level locks, and reload-safe web startup behavior.
+description: Implement and review a prescribed SQLite application pattern for schemas, read/write scopes, migration coordination, and pre-migration backups.
 ---
 
 # SQLite Best Practices
 
+Use this operating model for application-owned SQLite databases on local storage. Implement it through the application's driver and framework; helper names and language syntax may vary, but the transaction, locking, and backup contracts below must hold. Apply it within the requested scope.
+
+Use the stated defaults. Depart from them only for a concrete compatibility or deployment constraint, and explain the replacement and which guarantees it preserves. In-memory databases and managed SQLite services require their supported equivalents for file-specific operations.
+
 ## Schema
 
-- Use `STRICT` tables by default: every `CREATE TABLE` should end with `) STRICT;` unless there is a specific compatibility reason not to.
-- Use explicit column types and constraints. Prefer `NOT NULL`, `CHECK`, `UNIQUE`, and foreign keys over application-only validation when the database can enforce the invariant.
-- Enable foreign keys on every connection with `PRAGMA foreign_keys = ON`; SQLite does not enforce them by default for new connections.
-- For a baseline/current-schema migration where legacy DBs are not supported, prefer plain `CREATE TABLE ...` over `CREATE TABLE IF NOT EXISTS ...` so unexpected pre-existing schemas fail loudly instead of being silently marked applied.
+- Use `STRICT` for new ordinary tables. It requires SQLite 3.37 or later and accepts `INT`, `INTEGER`, `REAL`, `TEXT`, `BLOB`, and `ANY`. Choose representations for dates and booleans deliberately. Exempt virtual tables and tool-managed schemas; document compatibility exceptions.
+- Enforce database invariants with explicit types, `NOT NULL`, `CHECK`, `UNIQUE`, and foreign keys.
+- In versioned migrations, use plain `CREATE TABLE` when an unexpected existing table must fail migration. Do not hide schema drift with `IF NOT EXISTS`.
 
 ## Connections
 
-- Configure every SQLite connection with shared pragmas: `PRAGMA journal_mode = WAL` and `PRAGMA foreign_keys = ON`.
-- Prefer autocommit connections when application code owns transaction boundaries. For Python's `sqlite3`, use `isolation_level=None` and issue transaction control explicitly.
-- Keep connection ownership explicit. Request handlers should open and close DB connections per request. Long-running workers may keep one connection for the job lifetime.
-- Use context managers so connections commit/rollback predictably and always close.
-- Keep SQLite connection policy in one helper so normal app connections, worker connections, and migration connections do not drift.
-- Expose distinct helpers for statement-scoped reads, consistent read snapshots, and writes. Avoid an ambiguous `database()` or `transaction()` helper that can silently serve all three roles.
+- Centralize connection configuration and ownership. Apply connection-local settings to every application connection, including pooled and worker connections. Configure migration connections explicitly, accounting for connections created by the migration tool.
+- Enable and verify `PRAGMA foreign_keys = ON` before transactions begin.
+- Initialize file-backed databases with `PRAGMA journal_mode = WAL` and verify the returned mode. WAL persists; do not try to change journal mode on each request. Do not place an ordinary WAL database on a network filesystem shared by clients on different hosts.
+- Set a bounded busy timeout on every connection; use five seconds unless the application has a different explicit latency budget. Use `synchronous=FULL` for durable commits. Use `NORMAL` only when loss of recent commits after a power or OS failure is an accepted application requirement.
+- Keep connections in SQLite autocommit mode outside explicit transaction scopes. Let one layer own transaction control; adapt framework APIs to this contract instead of layering independent transaction managers.
+- Acquire and release connections through scoped ownership. Close owned connections and return borrowed connections only after their transactions and cursors have ended. Workers may reuse connections, but must release them for maintenance.
+- Never let unrelated concurrent tasks interleave work on a connection with an active transaction. Respect the driver's rules for asynchronous transaction callbacks; commit only after all work has completed.
 
-## Transaction Modes
+## Read and Write Scopes
 
-- Statement-scoped reads should use a dedicated autocommit read connection with `PRAGMA query_only = ON`. Every statement still runs inside SQLite's implicit read transaction, which ends when the statement and its cursor are finalized. Do not issue explicit `BEGIN` for independent one-shot queries, and consume or close cursors promptly; this prevents accidental writes without unnecessarily pinning a WAL snapshot.
-- Consistent multi-query reads should use a separate read-transaction helper. Enable `query_only`, issue explicit `BEGIN`, and end the transaction promptly with commit or rollback.
-- Writes should use a dedicated write-transaction helper that issues `BEGIN IMMEDIATE`, commits on success, and rolls back on every exception. Immediate mode reserves the single writer slot at entry and avoids a deferred transaction failing later during a read-to-write upgrade.
-- Keep write transaction bodies short and database-only. Complete network calls, browser automation, model or OCR calls, file operations, sleeps, subprocesses, and expensive computation before `BEGIN IMMEDIATE`.
-- Do not mechanically wrap broad application scopes in `BEGIN IMMEDIATE`. Read and prepare candidates first, then open the write transaction only to revalidate and apply a bounded mutation.
-- Long-running workers may reuse an autocommit connection, but every mutation must still occur inside the write-transaction helper. Reject accidental nested transactions, for example by checking `conn.in_transaction` before beginning.
-- Instrument write helpers to warn when a transaction exceeds the application's short-duration budget.
-- Test the contract: read helpers must reject DML, read snapshots must have explicit and promptly closed transaction boundaries, and write helpers must commit on success and roll back on failure.
+Expose distinct operations for these three contracts, using helpers or equivalent framework APIs:
+
+- **Statement-scoped reads:** use an autocommit connection with `PRAGMA query_only = ON`. Do not issue `BEGIN` for independent queries. Consume or close cursors and iterators promptly so they do not retain snapshots.
+- **Consistent read snapshots:** enable `query_only`, issue `BEGIN`, run related queries on the same connection, then commit or roll back promptly. The snapshot begins with the first database read, not with `BEGIN` alone.
+- **Writes:** route application mutations through a scope that issues `BEGIN IMMEDIATE`, commits on success, and rolls back any remaining transaction on body or commit failure. Preserve the original failure. Although a standalone statement is already atomic, use this write scope consistently for ownership and contention handling.
+
+Lease a connection exclusively to its scope. Use separate read/write connections or reset and verify connection-local settings before reuse; never toggle `query_only` underneath another borrower. It is an accidental-write guard, not a security boundary.
+
+Keep write transaction bodies short and database-only. Complete network calls, file operations, sleeps, and expensive computation before entering the scope. Revalidate prepared candidates inside the transaction before applying a bounded mutation. Coordinate external side effects through an explicit protocol, such as an outbox; SQLite rollback cannot undo them.
+
+Reject accidental nested transactions; use explicit savepoints where nesting is required. `BEGIN IMMEDIATE` can still fail with `SQLITE_BUSY`. Bound retries, retry only understood transient failures, and restart the transaction and its reads when its snapshot is stale. Instrument write scopes against an application-defined duration budget.
 
 ## Migration Coordination
 
-Use a real migration history tool, but keep SQLite locking policy explicit in the app:
+- Use a migration history tool and an application-level shared/exclusive maintenance gate. Normal clients hold shared access for the lifetime of their open database connections; the migrator holds exclusive access. A separate lock file with shared/exclusive OS locks is one implementation. Acquire the gate before opening SQLite and close connections before releasing it.
+- Drain workers and pools before maintenance, prevent new application connections, and bound lock waits. Every client must participate in the gate or be stopped for the entire maintenance window, including administrative tools. The migration tool's own lock only serializes its migrators; it does not replace this gate.
+- Keep exclusive maintenance ownership from the pending-state recheck through backup, migration, verification, and connection cleanup. Never release it between backup and migration.
+- Do not hold an exclusive SQLite connection while a migration tool opens additional connections. Close the backup connection before handing control to such a tool, while retaining the application gate. If exclusive SQLite locking is needed throughout migration, use a tested tool integration with compatible connection ownership.
 
-- Use a separate app-level lock file such as `<db>.migrate.lock`: normal DB clients take a shared `flock`, the migrator takes an exclusive `flock`.
-- Treat that lock as cooperative app coordination, not as SQLite enforcement. It prevents app code from racing into migrations and gives nicer behavior than random `database is locked` errors.
-- For migrations, open one dedicated SQLite connection, configure shared pragmas, then set `PRAGMA locking_mode = EXCLUSIVE`.
-- After setting exclusive mode, issue a real schema read, for example `SELECT name FROM sqlite_master WHERE type = 'table' LIMIT 1`, so SQLite actually acquires the exclusive lock.
+## Migration Sequence
 
-## Startup Flow
+1. Read the complete migration set from disk.
+2. Under shared maintenance access, use a genuinely read-only pending-state probe for the fast path. Return if nothing is pending. If the tool cannot check without initializing or upgrading its bookkeeping, skip this fast path.
+3. Drain clients and acquire exclusive maintenance access. Recheck pending state with a read-only probe where available. Determine whether a nonempty database already exists before opening a connection that could create it. Do not reuse an existence check made before releasing and reacquiring the gate.
+4. Back up an existing database using the procedure below before any migration-tool initialization or schema/history changes. Skip backup only for a new, empty database. When no read-only probe exists, back up before invoking the tool even if it may subsequently find no pending migrations.
+5. Initialize the migration tool, recheck its pending set, and apply migrations through its transaction and history mechanism.
+6. Verify the resulting schema/history and foreign-key integrity. Close migration connections before releasing exclusive maintenance access. On failure, stop startup, retain the backup, and report the failed migration; do not silently proceed or restore over the database.
 
-Make the migration entrypoint cheap and deliberate:
+For table rebuilds that require disabling foreign keys, disable them on the migration connection before starting its transaction, run and inspect `foreign_key_check` before committing, and restore enforcement afterward. Follow SQLite's documented rebuild procedure.
 
-1. Read migrations from disk.
-2. Capture `needs_backup = db_path.exists() and db_path.stat().st_size > 0` before opening SQLite, so fresh DB creation does not trigger a backup.
-3. Under a shared migration lock, check whether migrations are pending. If none are pending, return without taking the exclusive lock.
-4. If pending, take the exclusive migration lock, open the single exclusive migration connection, recheck pending state, then back up and apply.
+## Pre-Migration Backup
 
-## Backup Flow
+For local file-backed databases, use this sequence while holding exclusive maintenance access:
 
-Before applying pending migrations to an existing DB:
+1. Open a fresh dedicated backup connection and set `locking_mode=EXCLUSIVE` before its first database access, including any journal-mode query. Then perform a real schema read to acquire the lock, consume or close its cursor, and verify WAL mode. Do not reuse a connection that already accessed the database in normal locking mode. `SELECT 1` does not touch the database file; `BEGIN EXCLUSIVE` does not exclude WAL readers.
+2. Outside an active transaction, run `PRAGMA wal_checkpoint(TRUNCATE)`. Inspect the result: fail if `busy` is nonzero or checkpointed frames differ from log frames. Do not copy after an unsuccessful checkpoint.
+3. Copy the main database to a unique path in a local backup directory while retaining the exclusive SQLite connection. Use a reflink copy on supported storage, for example `cp --reflink=always -- <db> <backup>`. Abort migration on copy failure; never overwrite an earlier backup.
+4. Close the backup connection, keeping the application maintenance gate held. Open the backup independently, require `PRAGMA quick_check` to return `ok`, and close it before continuing. Treat a failed verification as a failed backup.
 
-- Run `PRAGMA wal_checkpoint(TRUNCATE)` on the migration connection.
-- Check the checkpoint result: fail if `busy` is nonzero or if checkpointed frames do not match log frames.
-- Copy only the main DB file after the checkpoint, using `cp --reflink=always <db> <backup>`.
-- Keep backups in a local backup directory and do not auto-delete them during the migration command.
+If the platform cannot provide this locked file-copy mechanism, use the SQLite backup API or the platform's consistent snapshot API instead. This is a portability substitution: keep the same maintenance window, unique destination, verification, and failure behavior. Never copy only the main file of a live WAL database without the checkpoint and exclusion steps above.
 
-This relies on WAL being fully checkpointed before the reflink copy. The exclusive migration connection prevents cooperating SQLite clients from changing the DB during the checkpoint/copy window.
+Keep backups after both successful and failed migrations. Do not delete them in the migration command; retention cleanup is a separate operation with an explicit policy. Verify restoration as part of testing the backup integration.
 
-## Web Reloaders
+## Startup and Reloaders
 
-Do not run migrations from a reloaded app factory such as `create_app()`.
+Run migrations through a deliberate command or a serialized server entrypoint before accepting application traffic. Do not execute them from module imports, reloaded app factories, or repeated lifecycle callbacks.
 
-- The CLI/server entrypoint may run `init_db()` once before launching uvicorn.
-- The web app factory should only wait for pending migrations to disappear, typically polling once per second.
-- This lets developers edit migration files while a reloader is active without the reloader silently applying half-written migrations.
+Startup must check schema compatibility using a read-only path. Fail with an actionable migration command when migration is required. Wait only if an identified migration process is running, with a deadline and an actionable timeout; never poll indefinitely for work that nobody will perform.
 
-## Python And Yoyo
+## Verification and References
 
-When using Python and yoyo:
+When changing this infrastructure, verify read scopes reject writes, snapshots remain consistent, write scopes commit and roll back (including commit failure), and maintenance excludes clients. Use separate connections or processes for contention tests. Verify repeated migration runs, backup failure stopping migration, and restoration from a produced backup.
 
-- Open the migration SQLite connection yourself instead of letting yoyo's default SQLite backend create it.
-- Set `conn.isolation_level = None`, matching yoyo's own SQLite backend. This puts Python's sqlite3 wrapper in autocommit mode so yoyo's explicit `BEGIN`, `COMMIT`, `ROLLBACK`, and savepoints are the only transaction machinery in play.
-- Intercept yoyo with a custom SQLite backend that returns the app-owned connection.
-- Override the backend's `copy()` so it returns another backend wrapper over the same connection instead of opening a second connection.
-- This avoids yoyo's default `file:...?cache=shared` connection and prevents self-deadlock under exclusive locking.
-
-## Pitfalls
-
-- `locking_mode=EXCLUSIVE` in WAL mode blocks other SQLite connections once the DB is actually touched; it is not a polite multi-reader WAL mode.
-- Holding an exclusive SQLite connection while the migration tool opens a second connection can block the migration tool itself. Prefer one app-owned connection for the whole migration run when the tool allows it.
-- `SELECT 1` does not touch the DB file; use a real schema/table read to trigger the exclusive lock.
-- App-level `flock` and SQLite exclusive locking are complementary. Keep both unless all clients and tools are guaranteed to be perfectly controlled.
+- [SQLite transactions](https://www.sqlite.org/lang_transaction.html), [WAL](https://www.sqlite.org/wal.html), and [connection pragmas](https://www.sqlite.org/pragma.html).
+- [STRICT tables](https://www.sqlite.org/stricttables.html), [schema rebuilds](https://www.sqlite.org/lang_altertable.html#making_other_kinds_of_table_schema_changes), and [backup API](https://www.sqlite.org/backup.html).
+- For Python's `sqlite3` or Yoyo, read [the Python/Yoyo example](references/python-yoyo.md) for stack-specific transaction and connection ownership details. The operating model above still applies.
