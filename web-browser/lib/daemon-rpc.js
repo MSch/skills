@@ -11,13 +11,17 @@ export function defaultSocketPath() {
 }
 
 export function callDaemon(method, params = {}, options = {}) {
+  const threadId = process.env.CODEX_THREAD_ID;
+  if (!threadId?.trim()) {
+    throw new Error("CODEX_THREAD_ID is required; run agent-web from a Codex thread");
+  }
   const socketPath = options.socketPath || defaultSocketPath();
   const timeout = options.timeout ?? 45000;
   const request = {
     id: 1,
     method,
     params,
-    callerPid: process.pid,
+    threadId,
   };
 
   return new Promise((resolve, reject) => {

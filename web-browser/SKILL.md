@@ -11,6 +11,12 @@ socket-activated browser daemon on demand; do not start Chrome manually.
 
 Install notes are in `README.md`.
 
+`CODEX_THREAD_ID` is required and identifies the browser session. Each Codex
+thread, including each subagent, has its own tabs, active tab, and snapshot refs.
+Commands without it fail rather than share a fallback session. Use
+`close-session` when finished; task completion does not automatically close tabs.
+The daemon retains its existing global idle timeout.
+
 ## Navigate
 
 ```bash

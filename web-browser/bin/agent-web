@@ -149,7 +149,7 @@ async function main() {
     console.log(`chrome: ${status.chromeUp ? "up" : "down"}${status.chromeConnected ? " (connected)" : ""}`);
     console.log(`chromePort: ${status.chromePort}`);
     console.log(`profile: ${status.profileDir}`);
-    console.log(`caller: ${status.caller.id}`);
+    console.log(`thread: ${status.threadId}`);
     console.log("");
     if (status.clients.length === 0) {
       console.log("No tracked clients");

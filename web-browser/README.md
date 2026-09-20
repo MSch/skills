@@ -12,7 +12,11 @@ systemctl --user link "$PWD/systemd/agent-web-browser.socket" "$PWD/systemd/agen
 systemctl --user enable --now agent-web-browser.socket
 ```
 
-Verify:
+Commands require `CODEX_THREAD_ID`, which Codex supplies to spawned processes.
+For manual use, export a distinct value for your browser session first. Tabs are
+scoped to that ID; use `close-session` to release them when finished.
+
+Verify from a Codex thread:
 
 ```bash
 ./bin/agent-web daemon-status

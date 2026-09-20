@@ -14,8 +14,6 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { connect as connectChrome } from "../lib/chrome-cdp.js";
-import { identifyGroupLeader } from "../lib/process-group.js";
-import { pidfdUnavailableReason, watchPidExit } from "../lib/pidfd-watch.js";
 import { collectFrames } from "../lib/page-scripts.js";
 
 const DEBUG = process.env.DEBUG === "1";
@@ -37,7 +35,6 @@ let idleTimer = null;
 const groups = new Map();
 const targetOwners = new Map();
 const attachedSessions = new Map();
-let pidfdWarningLogged = false;
 
 function resetGroupRefs(group) {
   group.refs.clear();
@@ -345,8 +342,6 @@ function getGroup(groupId) {
       refs: new Map(),
       nextRef: 1,
       refContext: null,
-      leaderPid: null,
-      watcher: null,
     });
   }
   return groups.get(groupId);
@@ -355,15 +350,6 @@ function getGroup(groupId) {
 async function closeGroupTargets(groupId, reason) {
   const group = groups.get(groupId);
   if (!group) return;
-
-  if (group.watcher) {
-    try {
-      group.watcher.close();
-    } catch {
-      // ignore
-    }
-    group.watcher = null;
-  }
 
   const targetIds = Array.from(group.targets);
   for (const targetId of targetIds) targetOwners.delete(targetId);
@@ -385,45 +371,6 @@ async function closeGroupTargets(groupId, reason) {
     }),
   );
   return targetIds.length;
-}
-
-function watchGroupLeader(group, caller) {
-  const leaderPid = caller.leader?.pid;
-  if (!leaderPid || group.leaderPid === leaderPid) return;
-
-  if (group.watcher) {
-    try {
-      group.watcher.close();
-    } catch {
-      // ignore
-    }
-    group.watcher = null;
-  }
-
-  let watcher;
-  try {
-    watcher = watchPidExit(leaderPid, (error) => {
-      if (error) {
-        log(`pidfd watcher for ${group.id} failed: ${error.message}`);
-        return;
-      }
-      void closeGroupTargets(group.id, `leader pid ${leaderPid} exited`);
-    });
-  } catch (e) {
-    log(`process-exit tab cleanup disabled for ${group.id}: ${e.message}`);
-    return;
-  }
-
-  if (!watcher) {
-    if (!pidfdWarningLogged) {
-      pidfdWarningLogged = true;
-      log(`process-exit tab cleanup disabled: ${pidfdUnavailableReason()}`);
-    }
-    return;
-  }
-
-  group.leaderPid = leaderPid;
-  group.watcher = watcher;
 }
 
 async function listPages(cdp) {
@@ -947,7 +894,10 @@ function armIdleTimer() {
 
 async function handleRequest(request) {
   armIdleTimer();
-  const caller = identifyGroupLeader(request.callerPid || process.ppid);
+  const { threadId } = request;
+  if (typeof threadId !== "string" || !threadId.trim()) {
+    throw new Error("threadId is required");
+  }
   const params = request.params || {};
 
   if (request.method === "daemonStatus") {
@@ -956,10 +906,9 @@ async function handleRequest(request) {
       profileDir: PROFILE_DIR,
       chromeConnected: !!chrome?.isOpen(),
       chromeUp: await isChromeUp(),
-      caller,
+      threadId,
       clients: Array.from(groups.values()).map((group) => ({
         id: group.id,
-        leaderPid: group.leaderPid,
         tabs: group.targets.size,
         activeTargetId: group.activeTargetId,
       })),
@@ -967,7 +916,7 @@ async function handleRequest(request) {
   }
 
   if (request.method === "status") {
-    const group = groups.get(caller.id);
+    const group = groups.get(threadId);
     const cdp = group ? await connectExistingChrome() : null;
     const pages = cdp ? await listPages(cdp) : [];
     const ownedPages = group ? pages.filter((page) => group.targets.has(page.targetId)) : [];
@@ -975,14 +924,14 @@ async function handleRequest(request) {
 
     return {
       ok: true,
-      session: caller.id,
+      session: threadId,
       tabs: cdp ? ownedPages.length : group?.targets.size || 0,
       activeUrl: activePage?.url || null,
     };
   }
 
   if (request.method === "listTabs") {
-    const group = groups.get(caller.id);
+    const group = groups.get(threadId);
     const cdp = group ? await connectExistingChrome() : null;
     if (!group || !cdp) return { tabs: [] };
     const pages = await listPages(cdp);
@@ -999,7 +948,7 @@ async function handleRequest(request) {
   }
 
   if (request.method === "close") {
-    const group = groups.get(caller.id);
+    const group = groups.get(threadId);
     const cdp = group ? await connectExistingChrome() : null;
     if (!group || !cdp) return { closed: false };
     const targetId = await getActiveTarget(cdp, group, { create: false });
@@ -1014,7 +963,7 @@ async function handleRequest(request) {
   }
 
   if (request.method === "closeSession") {
-    const group = groups.get(caller.id);
+    const group = groups.get(threadId);
     if (!group) return { closed: 0 };
     const cdp = await connectExistingChrome();
     const previousChrome = chrome;
@@ -1024,8 +973,7 @@ async function handleRequest(request) {
     return { closed };
   }
 
-  const group = getGroup(caller.id);
-  watchGroupLeader(group, caller);
+  const group = getGroup(threadId);
   const cdp = await ensureChrome();
 
   if (request.method === "newTab") {
