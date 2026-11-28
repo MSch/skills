@@ -2,13 +2,10 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import { callDaemon as sendDaemon } from "../lib/daemon-rpc.js";
-import {
-  COOKIE_DISMISS_SCRIPT,
-  IFRAME_DISMISS_SCRIPT,
-  PICK_SCRIPT,
-} from "../lib/page-scripts.js";
+
+const SCROLL_DIRECTIONS = new Set(["up", "down", "left", "right", "top", "bottom"]);
 
 let selectedTab;
 function callDaemon(method, params = {}, options = {}) {
@@ -16,23 +13,29 @@ function callDaemon(method, params = {}, options = {}) {
 }
 
 function usage() {
-  console.log("Usage: agent-web <command> [args] [--tab <targetId>]");
+  console.log("Usage: agent-web [--tab <targetId>] <command> [args]");
   console.log("");
   console.log("Commands:");
-  console.log("  open <url> [--new]");
-  console.log("  nav <url> [--new]");
+  console.log("  open|nav <url> [--new]");
   console.log("  snapshot [--role <role>] [--name <text>] [--text <text>] [--limit <n>]");
   console.log("           [--interactive|--headings|--links|--forms] [--context <n>]");
   console.log("           [--within <ref|selector>]");
   console.log("  click <ref|selector>");
+  console.log("  hover <ref|selector>");
   console.log("  fill <ref|selector> <value>");
+  console.log("  type <ref|selector> <text>");
   console.log("  press <ref|selector> <key|modifier+key>");
   console.log("  select <ref|selector> <value>");
   console.log("  check|uncheck <ref|selector>");
+  console.log("  scroll [up|down|left|right|top|bottom] [amount]");
+  console.log("  scroll <ref|selector> [up|down|left|right|top|bottom] [amount]");
+  console.log("  upload <ref|selector> <file...>");
+  console.log("  dialog [next] accept [prompt-text]");
+  console.log("  dialog [next] dismiss");
   console.log("  wait <ref|selector> --state visible|hidden [--timeout <ms>]");
   console.log("  wait-url <pattern> [--timeout <ms>]");
   console.log("  get <property> <ref|selector>");
-  console.log("  find role <role> <action> [--name <name>]");
+  console.log("  find role <role> <click|ref> [--name <name>]");
   console.log("  list-tabs");
   console.log("  switch-tab <targetId>");
   console.log("  eval <javascript>");
@@ -51,6 +54,17 @@ function usage() {
 function printValue(value) {
   if (value === "") return;
   console.log(value);
+}
+
+function printDialogs(result) {
+  if (!Array.isArray(result?.dialogs)) return;
+  for (const dialog of result.dialogs) {
+    const hint =
+      dialog.action === "auto-dismissed"
+        ? " (use 'dialog next accept' before triggering to accept)"
+        : "";
+    console.log(`! Dialog (${dialog.type}) ${dialog.action}: ${JSON.stringify(dialog.message)}${hint}`);
+  }
 }
 
 function normalizeUrl(value) {
@@ -96,56 +110,73 @@ function parseNonNegativeInteger(value, option) {
   return Number(value);
 }
 
-function parseSnapshotArgs(args) {
-  const params = {};
+function parsePositiveInteger(value, option) {
+  const num = parseNonNegativeInteger(value, option);
+  if (num <= 0) throw new Error(`${option} must be a positive integer`);
+  return num;
+}
+
+/**
+ * Parse command arguments cleanly, recognizing --tab, declared value/bool flags,
+ * and `--` to stop option parsing so literal values starting with `--` work.
+ */
+function parseCommandArgs(args, { valueFlags = [], boolFlags = [], leadingTab = undefined } = {}) {
+  const valueSet = new Set(valueFlags);
+  const boolSet = new Set(boolFlags);
+  const flags = {};
+  const seen = new Set();
+  const positionals = [];
+  let tab = leadingTab;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    const readValue = () => {
-      const value = args[++i];
-      if (value === undefined || value.startsWith("--")) {
-        throw new Error(`${arg} requires a value`);
-      }
-      return value;
-    };
-
-    if (arg === "--role") {
-      params.role = readValue();
-    } else if (arg === "--name") {
-      params.name = readValue();
-    } else if (arg === "--text") {
-      params.text = readValue();
-    } else if (arg === "--limit") {
-      params.limit = parseNonNegativeInteger(readValue(), "--limit");
-    } else if (arg === "--context") {
-      params.context = parseNonNegativeInteger(readValue(), "--context");
-    } else if (arg === "--within") {
-      params.within = readValue();
-    } else if (arg === "--interactive") {
-      params.preset = "interactive";
-    } else if (arg === "--headings") {
-      params.preset = "headings";
-    } else if (arg === "--links") {
-      params.preset = "links";
-    } else if (arg === "--forms") {
-      params.preset = "forms";
-    } else {
-      throw new Error(`Unknown snapshot argument: ${arg}`);
+    if (arg === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
     }
+    if (arg === "--tab") {
+      if (tab !== undefined) throw new Error("--tab may only be specified once");
+      const val = args[++i];
+      if (!val || val.startsWith("--")) throw new Error("--tab requires a target ID");
+      tab = val;
+      continue;
+    }
+    if (valueSet.has(arg)) {
+      if (seen.has(arg)) throw new Error(`Duplicate option: ${arg}`);
+      const val = args[++i];
+      if (val === undefined) throw new Error(`${arg} requires a value`);
+      seen.add(arg);
+      flags[arg] = val;
+      continue;
+    }
+    if (boolSet.has(arg)) {
+      if (seen.has(arg)) throw new Error(`Duplicate option: ${arg}`);
+      seen.add(arg);
+      flags[arg] = true;
+      continue;
+    }
+    if (arg.startsWith("--")) {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+    positionals.push(arg);
   }
 
-  return params;
+  return { positionals, flags, tab };
 }
 
 async function main() {
-  const [command, ...args] = process.argv.slice(2);
-  const tabIndex = args.indexOf("--tab");
-  if (tabIndex !== -1) {
-    selectedTab = args[tabIndex + 1];
-    if (!selectedTab || selectedTab.startsWith("--")) throw new Error("--tab requires a target ID");
-    args.splice(tabIndex, 2);
-    if (args.includes("--tab")) throw new Error("--tab may only be specified once");
+  const rawArgs = process.argv.slice(2);
+  let leadingTab;
+
+  // Support leading `--tab <targetId>` before the subcommand.
+  while (rawArgs[0] === "--tab") {
+    if (leadingTab !== undefined) throw new Error("--tab may only be specified once");
+    leadingTab = rawArgs[1];
+    if (!leadingTab || leadingTab.startsWith("--")) throw new Error("--tab requires a target ID");
+    rawArgs.splice(0, 2);
   }
+
+  const [command, ...args] = rawArgs;
 
   if (!command || command === "--help" || command === "-h") {
     usage();
@@ -153,6 +184,9 @@ async function main() {
   }
 
   if (command === "status") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    if (positionals.length > 0) throw new Error(`Unexpected argument: ${positionals[0]}`);
     const status = await callDaemon("status", {}, { timeout: 10000 });
     console.log(`ok: ${status.ok ? "yes" : "no"}`);
     console.log(`session: ${status.session}`);
@@ -162,10 +196,16 @@ async function main() {
   }
 
   if (command === "daemon-status") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    if (positionals.length > 0) throw new Error(`Unexpected argument: ${positionals[0]}`);
     const status = await callDaemon("daemonStatus", {}, { timeout: 10000 });
-    console.log(`socket: ok`);
-    console.log(`chrome: ${status.chromeUp ? "up" : "down"}${status.chromeConnected ? " (connected)" : ""}`);
-    console.log(`chromePort: ${status.chromePort}`);
+    console.log("socket: ok");
+    console.log(
+      `chrome: ${status.chromeUp ? "up" : "down"}${status.chromeConnected ? " (connected)" : ""}`,
+    );
+    console.log(`transport: ${status.transport || "pipe"}`);
+    if (status.chromePid) console.log(`chromePid: ${status.chromePid}`);
     console.log(`profile: ${status.profileDir}`);
     console.log(`thread: ${status.threadId}`);
     console.log("");
@@ -189,111 +229,229 @@ async function main() {
   }
 
   if (command === "nav" || command === "open") {
-    const rawUrl = args.find((arg) => !arg.startsWith("--"));
-    const newTab = args.includes("--new");
-    if (!rawUrl) {
-      console.error("Usage: agent-web nav <url> [--new]");
-      process.exit(1);
+    const { positionals, flags, tab } = parseCommandArgs(args, {
+      boolFlags: ["--new"],
+      leadingTab,
+    });
+    selectedTab = tab;
+    if (positionals.length !== 1) {
+      throw new Error("Usage: agent-web nav <url> [--new]");
     }
-    const url = normalizeUrl(rawUrl);
-    await callDaemon("nav", { url, newTab });
+    const url = normalizeUrl(positionals[0]);
+    const newTab = Boolean(flags["--new"]);
+    const result = await callDaemon("nav", { url, newTab });
     console.log(newTab ? "✓ Opened:" : "✓ Navigated to:", url);
+    printDialogs(result);
     return;
   }
 
   if (command === "snapshot") {
-    let params;
-    try {
-      params = parseSnapshotArgs(args);
-    } catch (e) {
-      console.error(`✗ ${e.message}`);
-      console.error("Usage: agent-web snapshot [--role <role>] [--name <text>] [--text <text>] [--limit <n>]");
-      console.error("                          [--interactive|--headings|--links|--forms] [--context <n>]");
-      console.error("                          [--within <ref|selector>]");
-      process.exit(1);
+    const { positionals, flags, tab } = parseCommandArgs(args, {
+      valueFlags: ["--role", "--name", "--text", "--limit", "--context", "--within"],
+      boolFlags: ["--interactive", "--headings", "--links", "--forms"],
+      leadingTab,
+    });
+    selectedTab = tab;
+    if (positionals.length > 0) {
+      throw new Error(`Unknown snapshot argument: ${positionals[0]}`);
     }
+    const presets = ["--interactive", "--headings", "--links", "--forms"].filter((f) => flags[f]);
+    if (presets.length > 1) {
+      throw new Error(`Only one preset flag may be specified (got ${presets.join(", ")})`);
+    }
+    const params = {};
+    if (flags["--role"] !== undefined) params.role = flags["--role"];
+    if (flags["--name"] !== undefined) params.name = flags["--name"];
+    if (flags["--text"] !== undefined) params.text = flags["--text"];
+    if (flags["--within"] !== undefined) params.within = flags["--within"];
+    if (flags["--limit"] !== undefined) params.limit = parseNonNegativeInteger(flags["--limit"], "--limit");
+    if (flags["--context"] !== undefined) params.context = parseNonNegativeInteger(flags["--context"], "--context");
+    if (presets.length === 1) params.preset = presets[0].slice(2);
+
     const result = await callDaemon("snapshot", params, { timeout: 30000 });
     printValue(result.text);
     return;
   }
 
-  if (command === "click") {
-    const locator = args[0];
-    if (!locator) {
-      console.error("Usage: agent-web click <ref|selector>");
-      process.exit(1);
+  if (command === "click" || command === "hover") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    if (positionals.length !== 1 || !positionals[0]) {
+      throw new Error(`Usage: agent-web ${command} <ref|selector>`);
     }
-    await callDaemon("click", { locator }, { timeout: 30000 });
-    console.log(`✓ Clicked ${locator}`);
+    const result = await callDaemon(command, { locator: positionals[0] }, { timeout: 30000 });
+    console.log(`✓ ${command === "click" ? "Clicked" : "Hovered"} ${positionals[0]}`);
+    printDialogs(result);
     return;
   }
 
-  if (command === "fill") {
-    const [locator, ...valueParts] = args;
+  if (command === "fill" || command === "type") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    const [locator, ...valueParts] = positionals;
     if (!locator || valueParts.length === 0) {
-      console.error("Usage: agent-web fill <ref|selector> <value>");
-      process.exit(1);
+      throw new Error(`Usage: agent-web ${command} <ref|selector> <${command === "fill" ? "value" : "text"}>`);
     }
-    const value = valueParts.join(" ");
-    await callDaemon("fill", { locator, value }, { timeout: 30000 });
-    console.log(`✓ Filled ${locator}`);
+    const text = valueParts.join(" ");
+    const payload = command === "fill" ? { locator, value: text } : { locator, text };
+    const result = await callDaemon(command, payload, { timeout: 30000 });
+    console.log(`✓ ${command === "fill" ? "Filled" : "Typed into"} ${locator}`);
+    printDialogs(result);
     return;
   }
 
   if (["press", "select", "check", "uncheck"].includes(command)) {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
     const expected = command === "press" || command === "select" ? 2 : 1;
-    if (args.length !== expected || !args[0]) throw new Error(`Usage: agent-web ${command} <ref|selector>${expected === 2 ? " <value>" : ""}`);
-    await callDaemon(command, { locator: args[0], key: args[1], value: args[1] });
+    if (positionals.length !== expected || !positionals[0]) {
+      throw new Error(
+        `Usage: agent-web ${command} <ref|selector>${expected === 2 ? " <value>" : ""}`,
+      );
+    }
+    const result = await callDaemon(command, {
+      locator: positionals[0],
+      key: positionals[1],
+      value: positionals[1],
+    });
     console.log(`✓ ${command}`);
+    printDialogs(result);
+    return;
+  }
+
+  if (command === "scroll") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    let locator = null;
+    let direction = null;
+    let amount = null;
+
+    if (positionals.length === 0) {
+      direction = "down";
+    } else if (SCROLL_DIRECTIONS.has(positionals[0])) {
+      if (positionals.length > 2) {
+        throw new Error("Usage: agent-web scroll [up|down|left|right|top|bottom] [amount]");
+      }
+      direction = positionals[0];
+      if (positionals[1] !== undefined) amount = parsePositiveInteger(positionals[1], "amount");
+    } else {
+      if (positionals.length > 3) {
+        throw new Error("Usage: agent-web scroll <ref|selector> [up|down|left|right|top|bottom] [amount]");
+      }
+      locator = positionals[0];
+      if (positionals[1] !== undefined) {
+        if (!SCROLL_DIRECTIONS.has(positionals[1])) {
+          throw new Error(`Invalid scroll direction: ${positionals[1]}`);
+        }
+        direction = positionals[1];
+      }
+      if (positionals[2] !== undefined) amount = parsePositiveInteger(positionals[2], "amount");
+    }
+
+    const result = await callDaemon("scroll", { locator, direction, amount }, { timeout: 30000 });
+    const m = result.metrics;
+    console.log(`✓ Scrolled (${m.scrollX}, ${m.scrollY} / ${m.scrollWidth}x${m.scrollHeight})`);
+    return;
+  }
+
+  if (command === "upload") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    const [locator, ...files] = positionals;
+    if (!locator || files.length === 0) {
+      throw new Error("Usage: agent-web upload <ref|selector> <file...>");
+    }
+    const resolved = files.map((file) => resolvePath(file));
+    await callDaemon("upload", { locator, files: resolved }, { timeout: 30000 });
+    console.log(`✓ Uploaded ${resolved.length} file${resolved.length === 1 ? "" : "s"} to ${locator}`);
+    return;
+  }
+
+  if (command === "dialog") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    let mode = "now";
+    let rest = positionals;
+    if (rest[0] === "next") {
+      mode = "next";
+      rest = rest.slice(1);
+    }
+    const action = rest[0];
+    if (action !== "accept" && action !== "dismiss") {
+      throw new Error("Usage: agent-web dialog [next] accept [prompt-text] | dismiss");
+    }
+    if (action === "dismiss" && rest.length > 1) {
+      throw new Error("dialog dismiss does not take prompt text");
+    }
+    const promptText = action === "accept" && rest.length > 1 ? rest.slice(1).join(" ") : undefined;
+    await callDaemon(
+      "dialog",
+      { mode, accept: action === "accept", ...(promptText !== undefined ? { promptText } : {}) },
+      { timeout: 15000 },
+    );
+    console.log(
+      mode === "next"
+        ? `✓ Armed next dialog to ${action}`
+        : `✓ Dialog ${action === "accept" ? "accepted" : "dismissed"}`,
+    );
     return;
   }
 
   if (command === "wait" || command === "wait-url") {
-    const [subject, ...flags] = args;
-    if (!subject || subject.startsWith("--")) throw new Error(`${command} requires a selector/ref or URL pattern`);
-    let state;
-    let timeout = 10000;
-    const seen = new Set();
-    for (let i = 0; i < flags.length; i += 2) {
-      const flag = flags[i];
-      const value = flags[i + 1];
-      if (!value || seen.has(flag)) throw new Error(`Missing or duplicate option: ${flag}`);
-      seen.add(flag);
-      if (flag === "--state" && command === "wait") state = value;
-      else if (flag === "--timeout") timeout = parseNonNegativeInteger(value, flag);
-      else throw new Error(`Unknown option: ${flag}`);
+    const { positionals, flags, tab } = parseCommandArgs(args, {
+      valueFlags: command === "wait" ? ["--state", "--timeout"] : ["--timeout"],
+      leadingTab,
+    });
+    selectedTab = tab;
+    if (positionals.length !== 1 || !positionals[0]) {
+      throw new Error(`${command} requires a selector/ref or URL pattern`);
     }
+    const subject = positionals[0];
+    const timeout =
+      flags["--timeout"] !== undefined
+        ? parseNonNegativeInteger(flags["--timeout"], "--timeout")
+        : 10000;
     if (timeout > 300000) throw new Error("--timeout must be at most 300000ms");
-    if (command === "wait" && !["visible", "hidden"].includes(state)) throw new Error("--state must be visible or hidden");
-    await callDaemon(command === "wait" ? "wait" : "waitUrl", {
-      locator: subject, pattern: subject, state, timeout,
-    }, { timeout: timeout + 15000 });
+    const state = flags["--state"];
+    if (command === "wait" && !["visible", "hidden"].includes(state)) {
+      throw new Error("--state must be visible or hidden");
+    }
+    await callDaemon(
+      command === "wait" ? "wait" : "waitUrl",
+      { locator: subject, pattern: subject, state, timeout },
+      { timeout: timeout + 15000 },
+    );
     console.log(`✓ ${command} satisfied`);
     return;
   }
 
   if (command === "get") {
-    const [property, locator] = args;
-    if (!property || !locator) {
-      console.error("Usage: agent-web get <property> <ref|selector>");
-      process.exit(1);
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    if (positionals.length !== 2 || !positionals[0] || !positionals[1]) {
+      throw new Error("Usage: agent-web get <property> <ref|selector>");
     }
+    const [property, locator] = positionals;
     const result = await callDaemon("get", { property, locator }, { timeout: 30000 });
     console.log(result.value);
     return;
   }
 
   if (command === "find") {
-    const [kind, role, action, ...rest] = args;
-    if (kind !== "role" || !role || !action) {
-      console.error('Usage: agent-web find role <role> <action> [--name <name>]');
-      process.exit(1);
+    const { positionals, flags, tab } = parseCommandArgs(args, {
+      valueFlags: ["--name"],
+      leadingTab,
+    });
+    selectedTab = tab;
+    const [kind, role, action, ...extra] = positionals;
+    if (kind !== "role" || !role || !action || extra.length > 0) {
+      throw new Error("Usage: agent-web find role <role> <click|ref> [--name <name>]");
     }
-    const nameIndex = rest.indexOf("--name");
-    const name = nameIndex === -1 ? null : rest.slice(nameIndex + 1).join(" ");
+    const name = flags["--name"] ?? null;
     const result = await callDaemon("find", { role, action, name }, { timeout: 30000 });
     if (action === "click") {
       console.log(`✓ Clicked ${result.ref}`);
+      printDialogs(result);
     } else {
       console.log(result.ref);
     }
@@ -301,71 +459,77 @@ async function main() {
   }
 
   if (command === "list-tabs") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    if (positionals.length > 0) throw new Error(`Unexpected argument: ${positionals[0]}`);
     const result = await callDaemon("listTabs", {}, { timeout: 10000 });
     if (result.tabs.length === 0) {
       console.log("No tabs");
       return;
     }
-    for (const tab of result.tabs) {
-      const marker = tab.active ? "*" : " ";
-      console.log(`${marker} ${tab.index}: ${tab.targetId} ${tab.title || "(untitled)"} ${tab.url}`);
+    for (const item of result.tabs) {
+      const marker = item.active ? "*" : " ";
+      console.log(`${marker} ${item.index}: ${item.targetId} ${item.title || "(untitled)"} ${item.url}`);
     }
     return;
   }
 
   if (command === "switch-tab") {
-    if (args.length !== 1 || !args[0].trim()) {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    if (positionals.length !== 1 || !positionals[0].trim()) {
       throw new Error("Usage: agent-web switch-tab <targetId>");
     }
-    const result = await callDaemon("switchTab", { targetId: args[0] });
+    const result = await callDaemon("switchTab", { targetId: positionals[0] });
     console.log(`✓ Switched to ${result.targetId}`);
     return;
   }
 
   if (command === "eval") {
-    const code = args.join(" ");
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    const code = positionals.join(" ");
     if (!code) {
-      console.error("Usage: agent-web eval '<javascript>'");
-      process.exit(1);
+      throw new Error("Usage: agent-web eval '<javascript>'");
     }
     const result = await callDaemon("eval", { code });
     printValue(result.formatted);
+    printDialogs(result);
     return;
   }
 
   if (command === "cdp") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
     let scope = "active";
     let targetId = null;
     let method;
     let jsonParams;
+    let maxArgs = 2;
 
-    if (args[0] === "browser") {
+    if (positionals[0] === "browser") {
       scope = "browser";
-      method = args[1];
-      jsonParams = args[2];
-    } else if (args[0] === "target") {
+      method = positionals[1];
+      jsonParams = positionals[2];
+      maxArgs = 3;
+    } else if (positionals[0] === "target") {
       scope = "target";
-      targetId = args[1];
-      method = args[2];
-      jsonParams = args[3];
+      targetId = positionals[1];
+      method = positionals[2];
+      jsonParams = positionals[3];
+      maxArgs = 4;
     } else {
-      method = args[0];
-      jsonParams = args[1];
+      method = positionals[0];
+      jsonParams = positionals[1];
     }
 
     if (!method || (scope === "target" && !targetId)) {
-      console.error("Usage: agent-web cdp <Domain.method> [json-params]");
-      console.error("       agent-web cdp browser <Domain.method> [json-params]");
-      console.error("       agent-web cdp target <targetId> <Domain.method> [json-params]");
-      process.exit(1);
+      throw new Error(
+        "Usage: agent-web cdp [browser | target <targetId>] <Domain.method> [json-params]",
+      );
     }
-
-    const unknown = args.slice(
-      scope === "browser" ? 3 : scope === "target" ? 4 : 2,
-    );
-    if (unknown.length > 0) {
-      console.error(`✗ Unknown argument: ${unknown[0]}`);
-      process.exit(1);
+    if (positionals.length > maxArgs) {
+      throw new Error(`Unknown argument: ${positionals[maxArgs]}`);
     }
 
     const result = await callDaemon(
@@ -383,28 +547,37 @@ async function main() {
   }
 
   if (command === "screenshot") {
-    const filepathArg = args.find((arg) => !arg.startsWith("--"));
-    const unknown = args.filter((arg) => arg !== "--full-page" && arg !== filepathArg);
-    if (unknown.length > 0) {
-      console.error(`✗ Unknown argument: ${unknown[0]}`);
-      console.error("Usage: agent-web screenshot [path] [--full-page]");
-      process.exit(1);
+    const { positionals, flags, tab } = parseCommandArgs(args, {
+      boolFlags: ["--full-page"],
+      leadingTab,
+    });
+    selectedTab = tab;
+    if (positionals.length > 1) {
+      throw new Error(`Unknown argument: ${positionals[1]}`);
     }
-    const result = await callDaemon("screenshot", { fullPage: args.includes("--full-page") });
+    const filepathArg = positionals[0];
+    const result = await callDaemon("screenshot", { fullPage: Boolean(flags["--full-page"]) });
     const filepath =
-      filepathArg || join(tmpdir(), `screenshot-${new Date().toISOString().replace(/[:.]/g, "-")}.png`);
+      filepathArg ||
+      join(tmpdir(), `screenshot-${new Date().toISOString().replace(/[:.]/g, "-")}.png`);
     writeFileSync(filepath, Buffer.from(result.data, "base64"));
     console.log(filepath);
     return;
   }
 
   if (command === "close") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    if (positionals.length > 0) throw new Error(`Unexpected argument: ${positionals[0]}`);
     const result = await callDaemon("close", {}, { timeout: 30000 });
     console.log(result.closed ? "✓ Closed current tab" : "○ No tab to close");
     return;
   }
 
   if (command === "close-session") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    if (positionals.length > 0) throw new Error(`Unexpected argument: ${positionals[0]}`);
     const result = await callDaemon("closeSession", {}, { timeout: 30000 });
     console.log(
       result.closed > 0
@@ -415,35 +588,29 @@ async function main() {
   }
 
   if (command === "pick") {
-    const message = args.join(" ");
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    const message = positionals.join(" ");
     if (!message) {
-      console.error("Usage: agent-web pick <message>");
-      process.exit(1);
+      throw new Error("Usage: agent-web pick <message>");
     }
-    const expression = `(${PICK_SCRIPT})(${JSON.stringify(message)})`;
-    const result = await callDaemon("pick", { expression, timeout: 300000 }, { timeout: 310000 });
+    const result = await callDaemon("pick", { message, timeout: 300000 }, { timeout: 310000 });
     printValue(result.formatted);
     return;
   }
 
   if (command === "dismiss-cookies") {
-    const reject = args.includes("--reject");
-    const unknown = args.filter((arg) => arg !== "--reject");
-    if (unknown.length > 0) {
-      console.error(`✗ Unknown argument: ${unknown[0]}`);
-      console.error("Usage: agent-web dismiss-cookies [--reject]");
-      process.exit(1);
+    const { positionals, flags, tab } = parseCommandArgs(args, {
+      boolFlags: ["--reject"],
+      leadingTab,
+    });
+    selectedTab = tab;
+    if (positionals.length > 0) {
+      throw new Error(`Unknown argument: ${positionals[0]}`);
     }
-    const accept = !reject;
+    const reject = Boolean(flags["--reject"]);
     const mode = reject ? "reject" : "accept";
-    const result = await callDaemon(
-      "dismissCookies",
-      {
-        mainExpression: `(${COOKIE_DISMISS_SCRIPT})(${accept})`,
-        frameExpression: `(${IFRAME_DISMISS_SCRIPT})(${accept})`,
-      },
-      { timeout: 45000 },
-    );
+    const result = await callDaemon("dismissCookies", { reject }, { timeout: 45000 });
     if (result.clicked.length > 0) {
       console.log(`✓ Dismissed cookie dialog (${mode}): ${result.clicked.join(", ")}`);
     } else {

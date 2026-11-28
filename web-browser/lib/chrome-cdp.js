@@ -1,100 +1,107 @@
 /**
- * Minimal CDP client - no puppeteer, no hangs
+ * Minimal zero-dependency CDP client over Chrome's --remote-debugging-pipe
+ * (null-delimited JSON on FD 3 write / FD 4 read).
  */
 
-import WebSocket from "ws";
-
-export async function connect(options = {}) {
-  const timeout = options.timeout ?? 5000;
-  const host = options.host || process.env.BROWSER_DEBUG_HOST || "127.0.0.1";
-  const port = Number(options.port || process.env.BROWSER_DEBUG_PORT || 9222);
-  const httpUrl = options.httpUrl || `http://${host}:${port}`;
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeout);
-
-  try {
-    const resp = await fetch(`${httpUrl}/json/version`, {
-      signal: controller.signal,
-    });
-    const { webSocketDebuggerUrl } = await resp.json();
-    clearTimeout(timeoutId);
-
-    return new Promise((resolve, reject) => {
-      const ws = new WebSocket(webSocketDebuggerUrl);
-      const connectTimeout = setTimeout(() => {
-        ws.close();
-        reject(new Error("WebSocket connect timeout"));
-      }, timeout);
-
-      ws.on("open", () => {
-        clearTimeout(connectTimeout);
-        resolve(new CDP(ws));
-      });
-      ws.on("error", (e) => {
-        clearTimeout(connectTimeout);
-        reject(e);
-      });
-    });
-  } catch (e) {
-    clearTimeout(timeoutId);
-    if (e.name === "AbortError") {
-      throw new Error(
-        `Connection timeout - is Chrome running with --remote-debugging-port=${port}?`,
-      );
-    }
-    throw e;
-  }
-}
-
 export class CDP {
-  constructor(ws) {
-    this.ws = ws;
+  constructor(writeStream, readStream) {
+    this.writeStream = writeStream;
+    this.readStream = readStream;
     this.closed = false;
     this.id = 0;
     this.callbacks = new Map();
-    this.sessions = new Map();
     this.eventHandlers = new Map();
+    this._buffer = Buffer.alloc(0);
 
-    ws.on("message", (data) => {
-      const msg = JSON.parse(data.toString());
-      if (msg.id && this.callbacks.has(msg.id)) {
-        const { resolve, reject } = this.callbacks.get(msg.id);
-        this.callbacks.delete(msg.id);
-        if (msg.error) {
-          reject(new Error(msg.error.message));
-        } else {
-          resolve(msg.result);
-        }
-        return;
-      }
-
-      if (msg.method) {
-        this.emit(msg.method, msg.params || {}, msg.sessionId || null);
-      }
+    readStream.on("data", (chunk) => {
+      this._onData(chunk);
     });
 
-    ws.on("close", () => {
-      this.closed = true;
-      const error = new Error("Chrome CDP connection closed");
-      for (const { reject } of this.callbacks.values()) {
-        reject(error);
-      }
-      this.callbacks.clear();
-      this.emit("CDP.closed", {}, null);
+    readStream.on("close", () => {
+      this._handleClose(new Error("Chrome CDP pipe closed"));
     });
 
-    ws.on("error", (error) => {
-      this.closed = true;
-      for (const { reject } of this.callbacks.values()) {
-        reject(error);
-      }
-      this.callbacks.clear();
-      this.emit("CDP.error", { error }, null);
+    readStream.on("end", () => {
+      this._handleClose(new Error("Chrome CDP pipe ended"));
+    });
+
+    readStream.on("error", (error) => {
+      this._handleError(error);
+    });
+
+    writeStream.on("error", (error) => {
+      this._handleError(error);
     });
   }
 
+  _onData(chunk) {
+    const buf = this._buffer.length > 0 ? Buffer.concat([this._buffer, chunk]) : chunk;
+    let start = 0;
+    let nullIndex = buf.indexOf(0, start);
+
+    while (nullIndex !== -1) {
+      if (nullIndex > start) {
+        const slice = buf.subarray(start, nullIndex).toString("utf8");
+        this._dispatchRaw(slice);
+      }
+      start = nullIndex + 1;
+      nullIndex = buf.indexOf(0, start);
+    }
+
+    this._buffer = start < buf.length ? Buffer.from(buf.subarray(start)) : Buffer.alloc(0);
+  }
+
+  _dispatchRaw(raw) {
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    if (msg.id && this.callbacks.has(msg.id)) {
+      const { resolve, reject } = this.callbacks.get(msg.id);
+      this.callbacks.delete(msg.id);
+      if (msg.error) {
+        reject(new Error(msg.error.message));
+      } else {
+        resolve(msg.result);
+      }
+      return;
+    }
+
+    if (msg.method) {
+      this.emit(msg.method, msg.params || {}, msg.sessionId || null);
+    }
+  }
+
+  _handleClose(error) {
+    if (this.closed) return;
+    this.closed = true;
+    for (const { reject } of this.callbacks.values()) {
+      reject(error);
+    }
+    this.callbacks.clear();
+    this.emit("CDP.closed", {}, null);
+  }
+
+  _handleError(error) {
+    if (this.closed) return;
+    this.closed = true;
+    for (const { reject } of this.callbacks.values()) {
+      reject(error);
+    }
+    this.callbacks.clear();
+    this.emit("CDP.error", { error }, null);
+  }
+
   isOpen() {
-    return !this.closed && this.ws.readyState === WebSocket.OPEN;
+    return (
+      !this.closed &&
+      !this.writeStream.destroyed &&
+      !this.writeStream.writableEnded &&
+      !this.readStream.destroyed
+    );
   }
 
   on(method, handler) {
@@ -117,7 +124,7 @@ export class CDP {
   emit(method, params, sessionId) {
     const handlers = this.eventHandlers.get(method);
     if (!handlers || handlers.size === 0) return;
-    for (const handler of handlers) {
+    for (const handler of [...handlers]) {
       try {
         handler(params, sessionId);
       } catch {
@@ -152,7 +159,13 @@ export class CDP {
         },
       });
 
-      this.ws.send(JSON.stringify(msg));
+      try {
+        this.writeStream.write(`${JSON.stringify(msg)}\0`);
+      } catch (err) {
+        clearTimeout(timeoutId);
+        this.callbacks.delete(msgId);
+        reject(err);
+      }
     });
   }
 
@@ -182,13 +195,13 @@ export class CDP {
         awaitPromise: true,
       },
       sessionId,
-      timeout
+      timeout,
     );
 
     if (result.exceptionDetails) {
       throw new Error(
         result.exceptionDetails.exception?.description ||
-          result.exceptionDetails.text
+          result.exceptionDetails.text,
       );
     }
     return result.result?.value;
@@ -199,7 +212,7 @@ export class CDP {
       "Page.captureScreenshot",
       { format: "png" },
       sessionId,
-      timeout
+      timeout,
     );
     return Buffer.from(data, "base64");
   }
@@ -214,11 +227,10 @@ export class CDP {
   }
 
   async evaluateInFrame(sessionId, frameId, expression, timeout = 30000) {
-    // Create isolated world for the frame
     const { executionContextId } = await this.send(
       "Page.createIsolatedWorld",
       { frameId, worldName: "cdp-eval" },
-      sessionId
+      sessionId,
     );
 
     const result = await this.send(
@@ -230,13 +242,13 @@ export class CDP {
         awaitPromise: true,
       },
       sessionId,
-      timeout
+      timeout,
     );
 
     if (result.exceptionDetails) {
       throw new Error(
         result.exceptionDetails.exception?.description ||
-          result.exceptionDetails.text
+          result.exceptionDetails.text,
       );
     }
     return result.result?.value;
@@ -244,6 +256,19 @@ export class CDP {
 
   close() {
     this.closed = true;
-    this.ws.close();
+    try {
+      this.writeStream.end();
+    } catch {
+      // ignore
+    }
+    try {
+      this.readStream.destroy();
+    } catch {
+      // ignore
+    }
   }
+}
+
+export function connectPipe(writeStream, readStream) {
+  return new CDP(writeStream, readStream);
 }

@@ -4,6 +4,11 @@ export const PICK_SCRIPT = `(message) => {
     const selections = [];
     const selectedElements = new Set();
 
+    const getClassText = (el) => {
+      if (typeof el.className === "string") return el.className.trim();
+      return (el.getAttribute && el.getAttribute("class") || "").trim();
+    };
+
     const overlay = document.createElement("div");
     overlay.style.cssText = "position:fixed;top:0;left:0;width:100%;height:100%;z-index:2147483647;pointer-events:none";
 
@@ -43,14 +48,16 @@ export const PICK_SCRIPT = `(message) => {
       while (current && current !== document.body) {
         const parentInfo = current.tagName.toLowerCase();
         const id = current.id ? "#" + current.id : "";
-        const cls = current.className ? "." + current.className.trim().split(/\\s+/).join(".") : "";
+        const classText = getClassText(current);
+        const cls = classText ? "." + classText.split(/\\s+/).join(".") : "";
         parents.push(parentInfo + id + cls);
         current = current.parentElement;
       }
+      const elClass = getClassText(el);
       return {
         tag: el.tagName.toLowerCase(),
         id: el.id || null,
-        class: el.className || null,
+        class: elClass || null,
         text: (el.textContent || "").trim().slice(0, 200) || null,
         html: el.outerHTML.slice(0, 500),
         parents: parents.join(" > "),
@@ -102,8 +109,8 @@ export const COOKIE_DISMISS_SCRIPT = `(acceptCookies) => {
   const isVisible = (el) => {
     if (!el) return false;
     const style = getComputedStyle(el);
-    return style.display !== 'none' && 
-           style.visibility !== 'hidden' && 
+    return style.display !== 'none' &&
+           style.visibility !== 'hidden' &&
            style.opacity !== '0' &&
            (el.offsetParent !== null || style.position === 'fixed' || style.position === 'sticky');
   };
@@ -120,15 +127,13 @@ export const COOKIE_DISMISS_SCRIPT = `(acceptCookies) => {
 
   const findButtonByText = (patterns, container = document) => {
     const buttons = Array.from(container.querySelectorAll('button, [role="button"], a.button, input[type="submit"], input[type="button"]'));
-    // Sort patterns by length descending to match more specific patterns first
     const sortedPatterns = [...patterns].sort((a, b) => b.length - a.length);
-    
-    // Check patterns in order of specificity (longest first)
+
     for (const pattern of sortedPatterns) {
       for (const btn of buttons) {
         const text = (btn.textContent || btn.value || '').trim().toLowerCase();
-        if (text.length > 100) continue; // Skip buttons with very long text
-        if (!isVisible(btn)) continue; // Skip hidden buttons
+        if (text.length > 100) continue;
+        if (!isVisible(btn)) continue;
         if (typeof pattern === 'string' ? text.includes(pattern) : pattern.test(text)) {
           return btn;
         }
@@ -136,7 +141,7 @@ export const COOKIE_DISMISS_SCRIPT = `(acceptCookies) => {
     }
     return null;
   };
-  
+
   const acceptPatterns = [
     'accept all', 'accept cookies', 'allow all', 'allow cookies',
     'i agree', 'i accept', 'yes, i agree', 'agree and continue',
@@ -146,7 +151,7 @@ export const COOKIE_DISMISS_SCRIPT = `(acceptCookies) => {
     'accetta tutti', 'accetta', 'accetto',
     'aceptar todo', 'aceptar', 'acepto',
     'aceitar tudo', 'aceitar',
-    'continue', 'agree',
+    'agree',
   ];
 
   const rejectPatterns = [
@@ -178,7 +183,7 @@ export const COOKIE_DISMISS_SCRIPT = `(acceptCookies) => {
   // YouTube (Google-owned, custom consent element)
   if (document.querySelector('ytd-consent-bump-v2-lightbox')) {
     const btn = Array.from(document.querySelectorAll('ytd-consent-bump-v2-lightbox button'))
-      .find(b => acceptCookies 
+      .find(b => acceptCookies
         ? b.textContent.includes('Accept all') || b.ariaLabel?.includes('Accept')
         : b.textContent.includes('Reject all') || b.ariaLabel?.includes('Reject'));
     if (btn) {
@@ -263,7 +268,6 @@ export const COOKIE_DISMISS_SCRIPT = `(acceptCookies) => {
     const containers = document.querySelectorAll(containerSel);
     for (const container of containers) {
       if (!isVisible(container)) continue;
-      // Skip html/body elements that might match
       if (container.tagName === 'HTML' || container.tagName === 'BODY') continue;
       const btn = findButtonByText(patterns, container);
       if (btn) { btn.click(); clicked.push('Generic (' + containerSel + ')'); return clicked; }
@@ -271,13 +275,10 @@ export const COOKIE_DISMISS_SCRIPT = `(acceptCookies) => {
   }
 
   // Last resort: find button near cookie-related text content
-  // Look for visible containers that mention "cookie" and have accept/reject buttons
-  // Include custom elements (Reddit uses rpl-modal-card, etc.)
   const allContainers = document.querySelectorAll('div, section, aside, [class*="modal"], [class*="dialog"], [role="dialog"]');
   for (const container of allContainers) {
     if (!isVisible(container)) continue;
     const text = container.textContent?.toLowerCase() || '';
-    // Must mention cookies and be reasonably sized (not the whole page)
     if (text.includes('cookie') && text.length > 100 && text.length < 3000) {
       const btn = findButtonByText(patterns, container);
       if (btn && isVisible(btn)) {
@@ -288,10 +289,9 @@ export const COOKIE_DISMISS_SCRIPT = `(acceptCookies) => {
     }
   }
 
-  // Final fallback: look for any visible button with exact accept/reject text
-  // that appears alongside cookie-related content on the page
+  // Final fallback: exact accept/reject text when cookie content is on the page
   if (document.body.textContent?.toLowerCase().includes('cookie')) {
-    const exactPatterns = acceptCookies 
+    const exactPatterns = acceptCookies
       ? ['accept all', 'accept cookies', 'allow all', 'i agree', 'alle akzeptieren']
       : ['reject all', 'decline all', 'reject optional', 'alle ablehnen'];
     const singleWordPatterns = acceptCookies ? ['accept', 'agree'] : ['reject', 'decline'];
@@ -305,7 +305,6 @@ export const COOKIE_DISMISS_SCRIPT = `(acceptCookies) => {
         return clicked;
       }
     }
-    // Try single-word matches as last resort
     for (const btn of buttons) {
       if (!isVisible(btn)) continue;
       const text = (btn.textContent || '').trim().toLowerCase();
@@ -326,17 +325,30 @@ export const IFRAME_DISMISS_SCRIPT = `(acceptCookies) => {
   const isVisible = (el) => {
     if (!el) return false;
     const style = getComputedStyle(el);
-    return style.display !== 'none' && 
-           style.visibility !== 'hidden' && 
+    return style.display !== 'none' &&
+           style.visibility !== 'hidden' &&
            style.opacity !== '0' &&
            (el.offsetParent !== null || style.position === 'fixed' || style.position === 'sticky');
   };
 
-  const rejectIndicators = ['do not', "don't", 'nicht', 'no ', 'refuse', 'reject', 'decline', 'deny', 'disagree', 'ablehnen', 'refuser', 'rifiuta', 'rechazar', 'manage', 'settings', 'options', 'customize'];
-  const acceptIndicators = ['accept', 'agree', 'allow', 'yes', 'ok', 'got it', 'continue', 'akzeptieren', 'zustimmen', 'accepter', 'accetta', 'aceptar'];
+  const rejectIndicators = [
+    'do not', "don't", 'nicht zustimmen', 'refuse', 'reject', 'decline',
+    'deny', 'disagree', 'ablehnen', 'refuser', 'rifiuta', 'rechazar',
+    'rejeitar', 'only necessary', 'necessary only', 'essential only', 'no thanks',
+  ];
+  const settingsIndicators = ['manage', 'settings', 'options', 'customize', 'preferences', 'einstellungen'];
+  const acceptSubstringIndicators = [
+    'accept', 'agree', 'allow', 'got it', 'akzeptieren', 'zustimmen',
+    'accepter', 'accetta', 'aceptar', 'aceitar',
+  ];
+  const acceptExactIndicators = ['ok', 'yes', 'continue'];
 
-  const isRejectButton = (text) => rejectIndicators.some(p => text.includes(p));
-  const isAcceptButton = (text) => acceptIndicators.some(p => text.includes(p)) && !isRejectButton(text);
+  const isSettingsButton = (text) => settingsIndicators.some(p => text.includes(p));
+  const isRejectButton = (text) => !isSettingsButton(text) && rejectIndicators.some(p => text.includes(p));
+  const isAcceptButton = (text) =>
+    !isRejectButton(text) &&
+    !isSettingsButton(text) &&
+    (acceptSubstringIndicators.some(p => text.includes(p)) || acceptExactIndicators.includes(text));
 
   const buttons = document.querySelectorAll('button, [role="button"]');
   for (const btn of buttons) {
@@ -349,7 +361,7 @@ export const IFRAME_DISMISS_SCRIPT = `(acceptCookies) => {
   const spBtn = acceptCookies
     ? document.querySelector('[title="Accept All"], [title="Accept"], [aria-label*="Accept"]')
     : document.querySelector('[title="Reject All"], [title="Reject"], [aria-label*="Reject"]');
-  if (spBtn) { spBtn.click(); clicked.push('Sourcepoint iframe'); return clicked; }
+  if (spBtn && isVisible(spBtn)) { spBtn.click(); clicked.push('Sourcepoint iframe'); return clicked; }
 
   return clicked;
 }`;

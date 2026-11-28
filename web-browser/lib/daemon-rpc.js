@@ -10,11 +10,18 @@ export function defaultSocketPath() {
   return join(runtimeDir, "agent-web", "browser.sock");
 }
 
-export function callDaemon(method, params = {}, options = {}) {
-  const threadId = process.env.CODEX_THREAD_ID;
-  if (!threadId?.trim()) {
-    throw new Error("CODEX_THREAD_ID is required; run agent-web from a Codex thread");
+export function resolveSessionId() {
+  const sessionId = process.env.AGENT_WEB_SESSION_ID || process.env.CODEX_THREAD_ID;
+  if (!sessionId?.trim()) {
+    throw new Error(
+      "AGENT_WEB_SESSION_ID (or CODEX_THREAD_ID) is required; set a distinct session ID for this agent/thread",
+    );
   }
+  return sessionId.trim();
+}
+
+export function callDaemon(method, params = {}, options = {}) {
+  const threadId = options.sessionId || resolveSessionId();
   const socketPath = options.socketPath || defaultSocketPath();
   const timeout = options.timeout ?? 45000;
   const request = {

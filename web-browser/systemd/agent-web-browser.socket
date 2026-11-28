@@ -3,7 +3,8 @@ Description=Agent Web Browser daemon socket
 
 [Socket]
 ListenStream=%t/agent-web/browser.sock
-DirectoryMode=0755
+DirectoryMode=0700
+SocketMode=0600
 RemoveOnStop=yes
 
 [Install]

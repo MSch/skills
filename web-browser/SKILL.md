@@ -1,24 +1,37 @@
 ---
 name: web-browser
-description: "Allows interacting with web pages by navigating, evaluating JavaScript, sending raw CDP commands, taking screenshots, picking elements, and dismissing cookie dialogs. When the agent needs to browse the web, it can use this skill to do so."
+description: "Allows interacting with web pages by navigating, taking accessibility snapshots, clicking, hovering, filling, typing, scrolling, uploading files, handling JS dialogs, evaluating JavaScript, sending raw CDP commands, taking screenshots, picking elements, and dismissing cookie dialogs. When the agent needs to browse the web, it can use this skill to do so."
 license: Stolen from Mario
 ---
 
 # Web Browser Skill
 
 Minimal browser tools for collaborative site exploration. Commands start the
-socket-activated browser daemon on demand; do not start Chrome manually.
+socket-activated browser daemon on demand (which launches Chrome over a private
+`--remote-debugging-pipe`); do not start Chrome manually.
 
 Install notes are in `README.md`.
 
-`CODEX_THREAD_ID` is required and identifies the browser session. Each Codex
-thread, including each subagent, has its own tabs, active tab, and snapshot refs.
-Commands without it fail rather than share a fallback session. Use
-`close-session` when finished; task completion does not automatically close tabs.
-The daemon exits after 10 minutes without commands by default (global, not per thread).
-Examples run from this skill directory; use its absolute path from other directories.
-Inspect before acting, use observed refs/selectors, and verify the resulting state.
-Refresh snapshots after page changes; wait for conditions rather than fixed delays.
+`AGENT_WEB_SESSION_ID` (or `CODEX_THREAD_ID`) is required and identifies the
+browser session. Each agent thread, including each subagent, has its own tabs,
+active tab, and per-tab snapshot refs. Commands without a session ID fail rather
+than share a fallback session. Use `close-session` when finished; task
+completion does not automatically close tabs. The daemon exits after 10 minutes
+without commands by default (global, not per thread, paused while commands are
+in flight).
+
+Note on shared profile & iframes: all sessions share one Chrome profile
+(`~/.cache/agent-web/profile`), so cookies and login state persist across
+sessions and are visible to concurrent threads on the same origin. Snapshots and
+CSS-selector actions cover the main document (including open shadow DOM via
+snapshot refs) but do not traverse cross-origin iframes (use `cdp` for embedded
+iframe widgets).
+
+Examples run from this skill directory; use its absolute path from other
+directories. Inspect before acting, use observed refs/selectors, and verify the
+resulting state. Refresh snapshots after page changes; wait for conditions
+rather than fixed delays. Pass `--` to stop option parsing if a positional value
+starts with `--`.
 
 ## Navigate
 
@@ -29,7 +42,8 @@ Refresh snapshots after page changes; wait for conditions rather than fixed dela
 
 `open` and `nav` are aliases: reuse the active tab, creating one if needed.
 `--new` creates and selects a new tab. URLs without a scheme default to
-`https://`. Navigation does not wait for page readiness; use `wait` then `snapshot`.
+`https://`. Navigation does not wait for page readiness; use `wait` then
+`snapshot`.
 
 ## Snapshot And Actions
 
@@ -41,13 +55,19 @@ Refresh snapshots after page changes; wait for conditions rather than fixed dela
 ./bin/agent-web snapshot --role link --name docs
 ./bin/agent-web snapshot --limit 80
 ./bin/agent-web click @e2
+./bin/agent-web hover @e5
 ./bin/agent-web fill @e3 "test@example.com"
+./bin/agent-web type @e3 " extra"
 ./bin/agent-web get text @e1
 ```
 
-`snapshot` prints an accessibility tree with thread/tab-scoped refs (`@e1`). Refresh
-it after page changes: surviving nodes keep refs, new nodes get refs, and removed
-nodes lose refs. Navigation, URL changes, and tab switches invalidate old refs.
+`snapshot` prints a `# <title> — <url>` header followed by an accessibility tree
+with thread/tab-scoped refs (`@e1`), current form values (`value="..."`), and
+key states (`[checked]`, `[disabled]`, `[expanded]`/`[collapsed]`, `[selected]`,
+`[pressed]`, `[required]`, `[readonly]`, `[invalid]`, `[focused]`, `[level=N]`).
+Refresh it after page changes: surviving nodes keep refs, new nodes get refs,
+and removed nodes lose refs. Navigation and URL changes invalidate old refs for
+that tab; switching tabs preserves each tab's refs.
 
 Snapshot output can be filtered when pages produce long accessibility trees:
 
@@ -59,11 +79,11 @@ Snapshot output can be filtered when pages produce long accessibility trees:
 ```
 
 `--role <role>` matches an exact accessibility role, case-insensitively.
-`--name <text>` matches accessible names; `--text <text>` matches role plus
-name. Both use case-insensitive substring matching; filters combine.
-`--limit <n>` limits matched entries before context expansion.
+`--name <text>` matches accessible names; `--text <text>` matches role, name,
+value, and states. Both use case-insensitive substring matching; filters
+combine. `--limit <n>` limits matched entries before context expansion.
 
-Preset filters are role groups:
+Preset filters are role groups (at most one per call):
 
 - `--interactive`: buttons, links, tabs, menu items, options, and form controls.
 - `--headings`: headings.
@@ -93,7 +113,9 @@ Actions accept snapshot refs or CSS selectors (first match):
 
 ```bash
 ./bin/agent-web click "#submit"
+./bin/agent-web hover "#menu-trigger"
 ./bin/agent-web fill "#email" "test@example.com"
+./bin/agent-web type "#search" "query"
 ./bin/agent-web get attr:href "a.download"
 ./bin/agent-web find role button click --name "Submit"
 ./bin/agent-web find role textbox ref --name "Email"
@@ -101,23 +123,35 @@ Actions accept snapshot refs or CSS selectors (first match):
 
 `get <property> <ref|selector>` supports `text` (textContent), `value`, `html`
 (outerHTML), `attr:<name>`, or a DOM property name with attribute fallback.
-`click`, `fill`, and form/keyboard actions scroll into view and wait up to 5s
-for a visible, enabled, unobscured target. `fill` replaces editable text (including
-contenteditable); `""` clears. Native input setters support framework-controlled
-fields. Fill, select, and checkbox actions verify the resulting value/state.
+`click`, `hover`, `fill`, `type`, and form/keyboard actions scroll into view and
+wait up to 5s for a visible, enabled, unobscured target.
+
+- `fill` replaces editable text (standard inputs including date/time/number,
+  textareas, and `contenteditable` via trusted CDP text insertion); `""` clears.
+  Native input setters support framework-controlled fields. Fill, select, and
+  checkbox actions verify the resulting value/state.
+- `type` appends character-by-character via real CDP key events (and
+  `Input.insertText` for non-ASCII/emoji), triggering `keydown`/`input`/`keyup`
+  listeners for search-as-you-type dropdowns and rich editors.
 
 `find role <role> <click|ref> [--name <text>]` takes the first match: exact role
 and substring name, both case-insensitive. `click` acts; `ref` prints the ref.
-Only `click` is interpreted as an action; other action strings also return a
-ref. It reuses cached snapshot refs; refresh `snapshot` after page changes.
+It reuses cached snapshot refs; refresh `snapshot` after page changes.
 
-## Keyboard, Forms, And Waits
+## Keyboard, Forms, Scrolling, Uploads, Dialogs, And Waits
 
 ```bash
 ./bin/agent-web press "#search" Enter
 ./bin/agent-web press @e3 Control+a
 ./bin/agent-web select "#country" AT
 ./bin/agent-web check "#agree"       # uncheck to clear
+./bin/agent-web scroll down          # up|down|left|right|top|bottom [px]
+./bin/agent-web scroll "#feed" down 600
+./bin/agent-web scroll "#footer"     # scroll element into view
+./bin/agent-web upload "#file-input" ./report.pdf
+./bin/agent-web dialog next accept   # or: dialog next accept "prompt answer"
+./bin/agent-web dialog next dismiss
+./bin/agent-web dialog accept        # handle a currently open JS dialog
 ./bin/agent-web wait "#results" --state visible --timeout 10000
 ./bin/agent-web wait ".spinner" --state hidden
 ./bin/agent-web wait-url 'https://example.com/results*'
@@ -129,6 +163,13 @@ Control/Ctrl, Alt, Meta, Shift using `+` (Shift+digits uses US punctuation).
 Use CDP for other keys.
 `select` chooses one native option by value (including in multi-selects).
 `check`/`uncheck` are idempotent and support native checkboxes.
+`upload` sets local files on `<input type="file">` via `DOM.setFileInputFiles`.
+
+JavaScript dialogs (`alert`, `confirm`, `prompt`) triggered during an action are
+automatically dismissed by default so commands never hang, and the CLI reports
+the dialog message and type. To accept or supply prompt text, run
+`dialog next accept [prompt-text]` right before triggering the action; use
+`dialog accept` / `dialog dismiss` to handle a dialog already open on the page.
 
 Waits default to 10s; `--timeout <ms>` accepts 0–300000 (0 checks once).
 Visible means a nonempty layout box without hidden/collapsed visibility; hidden
@@ -145,8 +186,9 @@ with `*` wildcards; other characters are literal. Timeouts fail explicitly.
 
 Evaluates an expression in the active tab; supports `await` and page mutations.
 For statements, use an async IIFE: `(async () => { /* ... */ return value; })()`.
-Use shell single quotes. Output is human-formatted; return `JSON.stringify(...)`
-for structured data, especially arrays of primitives or nested objects.
+Use shell single quotes. Output is human-formatted (primitives, arrays, and
+objects, with nested structures JSON-encoded); return `JSON.stringify(...)` when
+you need exact machine-parseable JSON.
 
 ## Raw CDP
 
@@ -212,17 +254,19 @@ Writes a PNG and prints its path; uses a temporary file if no path is supplied.
 
 `list-tabs` lists this thread's tabs with their target IDs; `*` marks the active
 tab. Use an ID from that list with `switch-tab` to activate it for subsequent
-commands. Switching to another thread's tab is rejected. After switching tabs,
-take a new snapshot before using refs.
+commands. Switching to another thread's tab is rejected. Each tab keeps its own
+snapshot refs across tab switches. Popups opened from an owned tab (e.g.
+`target="_blank"` or `window.open`) are automatically adopted into the same
+session and become its active tab.
 
 `close` closes the current tab; `close-session` closes all tabs owned by this
 thread.
 
-Append `--tab <targetId>` to page commands (navigation, snapshots, actions, waits,
-eval, screenshots, picking, cookie dismissal, close, or active-tab CDP) to target
-an owned tab without changing the default active tab. Refs belong to that tab's
-snapshot; use the same `--tab` for subsequent ref actions. Opening another tab
-preserves these refs. Not supported with
+Pass `--tab <targetId>` (either before the command or among its options) to page
+commands (navigation, snapshots, actions, scroll, upload, dialog, waits, eval,
+screenshots, picking, cookie dismissal, close, or active-tab CDP) to target an
+owned tab without changing the default active tab. Refs belong to that tab's
+snapshot; use the same `--tab` for subsequent ref actions. Not supported with
 `--new`, `cdp browser`, `cdp target`, or session/tab-management commands.
 
 ## Let The User Pick Elements
@@ -243,7 +287,8 @@ metadata (tag, id, class, text, HTML, ancestry), not snapshot refs.
 ```
 
 Best-effort cookie dialog handling, including iframe attempts. Accepts by
-default; `--reject` tries rejection. Reports what it clicked or that none was found.
+default; `--reject` tries rejection. Reports what it clicked or that none was
+found.
 
 ## Status
 
@@ -252,5 +297,5 @@ default; `--reject` tries rejection. Reports what it clicked or that none was fo
 ./bin/agent-web daemon-status
 ```
 
-`status` reports this thread ID, tab count, and active URL. `daemon-status`
-reports Chrome connectivity/profile/port and all tracked thread sessions.
+`status` reports this session ID, tab count, and active URL. `daemon-status`
+reports Chrome connectivity/transport/PID/profile and all tracked sessions.
