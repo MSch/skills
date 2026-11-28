@@ -1,5 +1,6 @@
 {
   "type": "module",
+  "packageManager": "pnpm@12.23.0",
   "bin": {
     "agent-web": "./bin/agent-web"
   }
