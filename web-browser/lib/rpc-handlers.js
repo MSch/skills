@@ -225,10 +225,11 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
   }
 
   return async function handleRequest(request) {
-    const { threadId } = request;
-    if (typeof threadId !== "string" || !threadId.trim()) {
-      throw new Error("threadId is required");
+    const rawSessionId = request.sessionId;
+    if (typeof rawSessionId !== "string" || !rawSessionId.trim()) {
+      throw new Error("sessionId is required");
     }
+    const clientSessionId = rawSessionId.trim();
     const params = request.params || {};
 
     if (params.tab !== undefined) {
@@ -239,7 +240,10 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
       ) {
         throw new Error("--tab is not supported for this operation");
       }
-      if (typeof params.tab !== "string" || !sessionStore.peekGroup(threadId)?.targets.has(params.tab)) {
+      if (
+        typeof params.tab !== "string" ||
+        !sessionStore.peekGroup(clientSessionId)?.targets.has(params.tab)
+      ) {
         throw new Error("Target is not owned by this session");
       }
     }
@@ -247,13 +251,13 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
     if (request.method === "daemonStatus") {
       return {
         ...chromeManager.status(),
-        threadId,
+        sessionId: clientSessionId,
         clients: sessionStore.listClients(),
       };
     }
 
     if (request.method === "status") {
-      const group = sessionStore.peekGroup(threadId);
+      const group = sessionStore.peekGroup(clientSessionId);
       const cdp = group ? chromeManager.existing() : null;
       const pages = cdp ? await listPages(cdp) : [];
       const ownedPages = group ? pages.filter((page) => group.targets.has(page.targetId)) : [];
@@ -261,14 +265,14 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
 
       return {
         ok: true,
-        session: threadId,
+        session: clientSessionId,
         tabs: cdp ? ownedPages.length : group?.targets.size || 0,
         activeUrl: activePage?.url || null,
       };
     }
 
     if (request.method === "listTabs") {
-      const group = sessionStore.peekGroup(threadId);
+      const group = sessionStore.peekGroup(clientSessionId);
       const cdp = group ? chromeManager.existing() : null;
       if (!group || !cdp) return { tabs: [] };
       const pages = await listPages(cdp);
@@ -285,7 +289,7 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
     }
 
     if (request.method === "switchTab") {
-      const group = sessionStore.peekGroup(threadId);
+      const group = sessionStore.peekGroup(clientSessionId);
       const { targetId } = params;
       if (!group?.targets.has(targetId)) {
         throw new Error("Target is not owned by this session");
@@ -298,7 +302,7 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
     }
 
     if (request.method === "close") {
-      const group = sessionStore.peekGroup(threadId);
+      const group = sessionStore.peekGroup(clientSessionId);
       const cdp = group ? chromeManager.existing() : null;
       if (!group || !cdp) return { closed: false };
       const targetId =
@@ -310,14 +314,14 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
     }
 
     if (request.method === "closeSession") {
-      const group = sessionStore.peekGroup(threadId);
+      const group = sessionStore.peekGroup(clientSessionId);
       if (!group) return { closed: 0 };
       const cdp = chromeManager.existing();
       const closed = await sessionStore.closeGroupTargets(cdp, group.id, "session closed by request");
       return { closed };
     }
 
-    const owner = sessionStore.getGroup(threadId);
+    const owner = sessionStore.getGroup(clientSessionId);
     const cdp = await chromeManager.ensure();
 
     if (request.method === "nav") {

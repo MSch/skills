@@ -23,11 +23,32 @@ let idleTimer = null;
 let inFlightRequests = 0;
 let shuttingDown = false;
 
-const sessionStore = createSessionStore({ log });
+const sessionStore = createSessionStore({
+  idleTimeoutMs: IDLE_TIMEOUT_MS,
+  onSessionIdle: async (sessionId) => {
+    if (shuttingDown) return;
+    if (sessionStore.inFlightCount(sessionId) > 0) return;
+    const cdp = chromeManager.existing();
+    const closed = await sessionStore.closeGroupTargets(
+      cdp,
+      sessionId,
+      `idle for ${IDLE_TIMEOUT_MS}ms`,
+    );
+    log(`session ${sessionId} idle for ${IDLE_TIMEOUT_MS}ms; closed ${closed} target(s)`);
+    if (sessionStore.listClients().length === 0 && inFlightRequests === 0) {
+      log("no active sessions remaining; exiting");
+      shutdown();
+    }
+  },
+  log,
+});
 const chromeManager = createChromeManager({
   profileDir: PROFILE_DIR,
   headless: HEADLESS,
-  onDisconnect: () => sessionStore.clear(),
+  onDisconnect: () => {
+    sessionStore.clear();
+    armIdleTimer();
+  },
   onTargetCreated: (params) => sessionStore.onTargetCreated(params),
   onTargetDestroyed: (params) => sessionStore.onTargetDestroyed(params),
   log,
@@ -48,9 +69,10 @@ function clearIdleTimer() {
 function armIdleTimer() {
   clearIdleTimer();
   if (shuttingDown || inFlightRequests > 0) return;
+  if (sessionStore.listClients().length > 0) return;
   if (!Number.isFinite(IDLE_TIMEOUT_MS) || IDLE_TIMEOUT_MS <= 0) return;
   idleTimer = setTimeout(() => {
-    log(`idle for ${IDLE_TIMEOUT_MS}ms; exiting`);
+    log(`no active sessions for ${IDLE_TIMEOUT_MS}ms; exiting`);
     shutdown();
   }, IDLE_TIMEOUT_MS);
   idleTimer.unref();
@@ -60,6 +82,7 @@ function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   clearIdleTimer();
+  sessionStore.clear();
   chromeManager.kill();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();
@@ -104,11 +127,16 @@ function handleSocket(socket) {
     if (aborted) return;
 
     let request;
+    let requestSessionId = null;
     inFlightRequests++;
     clearIdleTimer();
     try {
       const text = Buffer.concat(chunks).toString("utf8").trim();
       request = JSON.parse(text);
+      if (typeof request?.sessionId === "string" && request.sessionId.trim()) {
+        requestSessionId = request.sessionId.trim();
+        sessionStore.beginRequest(requestSessionId);
+      }
       const result = await handleRequest(request);
       if (!socket.writableEnded) {
         socket.end(`${JSON.stringify({ id: request.id, ok: true, result })}\n`);
@@ -120,6 +148,7 @@ function handleSocket(socket) {
         );
       }
     } finally {
+      if (requestSessionId) sessionStore.endRequest(requestSessionId);
       inFlightRequests = Math.max(0, inFlightRequests - 1);
       armIdleTimer();
     }

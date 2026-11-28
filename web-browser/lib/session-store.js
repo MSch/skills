@@ -1,35 +1,92 @@
 /**
- * Per-thread session groups and per-tab state management.
- * Keeps thread-level ownership separate from tab-level snapshot/dialog state.
+ * Per-session groups and per-tab state management.
+ * Keeps session-level ownership separate from tab-level snapshot/dialog state.
  */
 
-export function createSessionStore({ log = () => {} } = {}) {
+export function createSessionStore({
+  idleTimeoutMs = 0,
+  onSessionIdle = null,
+  log = () => {},
+} = {}) {
   const groups = new Map();
   const targetOwners = new Map();
+  const inFlightBySession = new Map();
+
+  function hasIdleTimeout() {
+    return Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 && typeof onSessionIdle === "function";
+  }
+
+  function clearSessionTimer(group) {
+    if (group?.idleTimer) {
+      clearTimeout(group.idleTimer);
+      group.idleTimer = null;
+    }
+  }
+
+  function armSessionTimer(sessionId) {
+    const group = groups.get(sessionId);
+    if (!group) return;
+    clearSessionTimer(group);
+    if (!hasIdleTimeout()) return;
+    if ((inFlightBySession.get(sessionId) || 0) > 0) return;
+    group.idleTimer = setTimeout(() => {
+      group.idleTimer = null;
+      if ((inFlightBySession.get(sessionId) || 0) > 0) return;
+      if (!groups.has(sessionId)) return;
+      Promise.resolve(onSessionIdle(sessionId)).catch((err) => {
+        log(`idle cleanup failed for ${sessionId}:`, err.message);
+      });
+    }, idleTimeoutMs);
+    group.idleTimer.unref();
+  }
+
+  function beginRequest(sessionId) {
+    if (!sessionId) return;
+    inFlightBySession.set(sessionId, (inFlightBySession.get(sessionId) || 0) + 1);
+    clearSessionTimer(groups.get(sessionId));
+  }
+
+  function endRequest(sessionId) {
+    if (!sessionId) return;
+    const next = (inFlightBySession.get(sessionId) || 0) - 1;
+    if (next <= 0) {
+      inFlightBySession.delete(sessionId);
+      armSessionTimer(sessionId);
+    } else {
+      inFlightBySession.set(sessionId, next);
+    }
+  }
+
+  function inFlightCount(sessionId) {
+    return inFlightBySession.get(sessionId) || 0;
+  }
 
   function clear() {
     targetOwners.clear();
     for (const group of groups.values()) {
+      clearSessionTimer(group);
       group.targets.clear();
       group.tabStates.clear();
       group.activeTargetId = null;
     }
+    groups.clear();
   }
 
-  function getGroup(threadId) {
-    if (!groups.has(threadId)) {
-      groups.set(threadId, {
-        id: threadId,
+  function getGroup(sessionId) {
+    if (!groups.has(sessionId)) {
+      groups.set(sessionId, {
+        id: sessionId,
         targets: new Set(),
         activeTargetId: null,
         tabStates: new Map(),
+        idleTimer: null,
       });
     }
-    return groups.get(threadId);
+    return groups.get(sessionId);
   }
 
-  function peekGroup(threadId) {
-    return groups.get(threadId) || null;
+  function peekGroup(sessionId) {
+    return groups.get(sessionId) || null;
   }
 
   function getTabState(group, targetId) {
@@ -128,6 +185,7 @@ export function createSessionStore({ log = () => {} } = {}) {
     const group = groups.get(groupId);
     if (!group) return 0;
 
+    clearSessionTimer(group);
     const targetIds = Array.from(group.targets);
     for (const targetId of targetIds) targetOwners.delete(targetId);
     group.targets.clear();
@@ -159,6 +217,9 @@ export function createSessionStore({ log = () => {} } = {}) {
   }
 
   return {
+    beginRequest,
+    endRequest,
+    inFlightCount,
     clear,
     getGroup,
     peekGroup,

@@ -10,25 +10,43 @@ export function defaultSocketPath() {
   return join(runtimeDir, "agent-web", "browser.sock");
 }
 
-export function resolveSessionId() {
-  const sessionId = process.env.AGENT_WEB_SESSION_ID || process.env.CODEX_THREAD_ID;
-  if (!sessionId?.trim()) {
-    throw new Error(
-      "AGENT_WEB_SESSION_ID (or CODEX_THREAD_ID) is required; set a distinct session ID for this agent/thread",
-    );
+const SESSION_ENV_VARS = [
+  "AGENT_WEB_SESSION_ID",
+  "CODEX_THREAD_ID",
+  "CLAUDE_CODE_SESSION_ID",
+  "ANTIGRAVITY_CONVERSATION_ID",
+];
+
+export function resolveSessionId(env = process.env) {
+  for (const name of SESSION_ENV_VARS) {
+    const value = env[name]?.trim();
+    if (value) return value;
   }
-  return sessionId.trim();
+
+  const tmuxPane = env.TMUX_PANE?.trim();
+  if (tmuxPane) {
+    const tmuxParts = (env.TMUX || "").trim().split(",");
+    const serverPid = tmuxParts.length >= 3 ? tmuxParts[tmuxParts.length - 2].trim() : "";
+    if (!/^\d+$/.test(serverPid)) {
+      throw new Error("TMUX_PANE is set without a valid TMUX environment variable");
+    }
+    return `tmux:${serverPid}:${tmuxPane}`;
+  }
+
+  throw new Error(
+    "No browser session ID found; set AGENT_WEB_SESSION_ID (or run inside Codex, Claude Code, Antigravity, or tmux)",
+  );
 }
 
 export function callDaemon(method, params = {}, options = {}) {
-  const threadId = options.sessionId || resolveSessionId();
+  const sessionId = options.sessionId || resolveSessionId();
   const socketPath = options.socketPath || defaultSocketPath();
   const timeout = options.timeout ?? 45000;
   const request = {
     id: 1,
     method,
     params,
-    threadId,
+    sessionId,
   };
 
   return new Promise((resolve, reject) => {

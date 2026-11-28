@@ -12,18 +12,22 @@ socket-activated browser daemon on demand (which launches Chrome over a private
 
 Install notes are in `README.md`.
 
-`AGENT_WEB_SESSION_ID` (or `CODEX_THREAD_ID`) is required and identifies the
-browser session. Each agent thread, including each subagent, has its own tabs,
-active tab, and per-tab snapshot refs. Commands without a session ID fail rather
-than share a fallback session. Use `close-session` when finished; task
-completion does not automatically close tabs. The daemon exits after 10 minutes
-without commands by default (global, not per thread, paused while commands are
-in flight).
+A session ID is required and resolved from the first non-empty environment
+variable in order: `AGENT_WEB_SESSION_ID`, `CODEX_THREAD_ID`,
+`CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, or the current tmux
+pane (`TMUX` + `TMUX_PANE` as `tmux:<serverPid>:<pane>`). Each session (including each
+isolated subagent or tmux pane) has its own tabs, active tab, and per-tab
+snapshot refs. Commands without a session ID fail rather than share a fallback
+session. Use `close-session` when finished; task completion does not
+automatically close tabs. Each session expires after 10 minutes without
+commands by default (`AGENT_WEB_IDLE_TIMEOUT_MS`, per session, paused while
+that session has commands in flight), closing its tabs; the daemon exits once
+no active sessions remain.
 
 Note on shared profile & iframes: all sessions share one Chrome profile
 (`~/.cache/agent-web/profile`), so cookies and login state persist across
-sessions and are visible to concurrent threads on the same origin. Snapshots and
-CSS-selector actions cover the main document (including open shadow DOM via
+sessions and are visible to concurrent sessions on the same origin. Snapshots
+and CSS-selector actions cover the main document (including open shadow DOM via
 snapshot refs) but do not traverse cross-origin iframes (use `cdp` for embedded
 iframe widgets).
 
@@ -62,7 +66,7 @@ starts with `--`.
 ```
 
 `snapshot` prints a `# <title> — <url>` header followed by an accessibility tree
-with thread/tab-scoped refs (`@e1`), current form values (`value="..."`), and
+with session/tab-scoped refs (`@e1`), current form values (`value="..."`), and
 key states (`[checked]`, `[disabled]`, `[expanded]`/`[collapsed]`, `[selected]`,
 `[pressed]`, `[required]`, `[readonly]`, `[invalid]`, `[focused]`, `[level=N]`).
 Refresh it after page changes: surviving nodes keep refs, new nodes get refs,
@@ -199,7 +203,7 @@ you need exact machine-parseable JSON.
 ```
 
 Send a raw Chrome DevTools Protocol command. By default, commands run against
-this thread's active tab:
+this session's active tab:
 
 ```bash
 ./bin/agent-web cdp Runtime.evaluate '{"expression":"document.title","returnByValue":true}'
@@ -212,7 +216,7 @@ Use `browser` for browser-level CDP commands:
 ./bin/agent-web cdp browser Browser.getVersion
 ```
 
-Use `target` to send a command to a specific tab owned by this thread:
+Use `target` to send a command to a specific tab owned by this session:
 
 ```bash
 ./bin/agent-web list-tabs
@@ -227,7 +231,7 @@ printf '%s\n' '{"expression":"document.body.innerText","returnByValue":true}' \
 ```
 
 Output is raw JSON from CDP. `cdp target` requires the selected target to belong
-to this thread. Raw CDP methods and parameters are otherwise unrestricted;
+to this session. Raw CDP methods and parameters are otherwise unrestricted;
 browser-scoped calls can access all tabs.
 
 ## Screenshot
@@ -252,15 +256,15 @@ Writes a PNG and prints its path; uses a temporary file if no path is supplied.
 ./bin/agent-web close-session
 ```
 
-`list-tabs` lists this thread's tabs with their target IDs; `*` marks the active
+`list-tabs` lists this session's tabs with their target IDs; `*` marks the active
 tab. Use an ID from that list with `switch-tab` to activate it for subsequent
-commands. Switching to another thread's tab is rejected. Each tab keeps its own
+commands. Switching to another session's tab is rejected. Each tab keeps its own
 snapshot refs across tab switches. Popups opened from an owned tab (e.g.
 `target="_blank"` or `window.open`) are automatically adopted into the same
 session and become its active tab.
 
 `close` closes the current tab; `close-session` closes all tabs owned by this
-thread.
+session.
 
 Pass `--tab <targetId>` (either before the command or among its options) to page
 commands (navigation, snapshots, actions, scroll, upload, dialog, waits, eval,

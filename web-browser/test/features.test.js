@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { serializeResult } from "../lib/rpc-handlers.js";
+import { resolveSessionId } from "../lib/daemon-rpc.js";
 import { buildSnapshot } from "../lib/snapshot.js";
 import { keyDescription } from "../lib/interactions.js";
 import { PICK_SCRIPT } from "../lib/page-scripts.js";
@@ -78,6 +79,57 @@ test("buildSnapshot formats header, values, and AX states", () => {
   );
 });
 
+test("resolveSessionId honors precedence across agent env vars and tmux fallback", () => {
+  assert.throws(() => resolveSessionId({}), /AGENT_WEB_SESSION_ID/);
+  assert.throws(() => resolveSessionId({ AGENT_WEB_SESSION_ID: "   " }), /AGENT_WEB_SESSION_ID/);
+
+  assert.equal(
+    resolveSessionId({
+      TMUX: "/tmp/tmux-1000/default,12345,0",
+      TMUX_PANE: "%7",
+    }),
+    "tmux:12345:%7",
+  );
+  assert.throws(() => resolveSessionId({ TMUX_PANE: "%7" }), /TMUX_PANE is set without a valid TMUX/);
+  assert.throws(
+    () => resolveSessionId({ TMUX: "/tmp/tmux-1000/default", TMUX_PANE: "%7" }),
+    /TMUX_PANE is set without a valid TMUX/,
+  );
+  assert.throws(
+    () => resolveSessionId({ TMUX: "/tmp/tmux-1000/default,12345,0" }),
+    /AGENT_WEB_SESSION_ID/,
+  );
+  assert.equal(
+    resolveSessionId({
+      TMUX: "/tmp/tmux-1000/default,12345,0",
+      TMUX_PANE: "%7",
+      ANTIGRAVITY_CONVERSATION_ID: "ag-conv-1",
+    }),
+    "ag-conv-1",
+  );
+  assert.equal(
+    resolveSessionId({
+      ANTIGRAVITY_CONVERSATION_ID: "ag-conv-1",
+      CLAUDE_CODE_SESSION_ID: "claude-sess-1",
+    }),
+    "claude-sess-1",
+  );
+  assert.equal(
+    resolveSessionId({
+      CLAUDE_CODE_SESSION_ID: "claude-sess-1",
+      CODEX_THREAD_ID: "codex-thread-1",
+    }),
+    "codex-thread-1",
+  );
+  assert.equal(
+    resolveSessionId({
+      CODEX_THREAD_ID: "codex-thread-1",
+      AGENT_WEB_SESSION_ID: "  override-1  ",
+    }),
+    "override-1",
+  );
+});
+
 test("keyDescription attaches editing commands for Ctrl/Meta shortcuts", () => {
   assert.deepEqual(keyDescription("Control+a").commands, ["selectAll"]);
   assert.deepEqual(keyDescription("Control+Shift+z").commands, ["redo"]);
@@ -135,16 +187,33 @@ test("cold-start concurrent nav across two threads preserves both tabs", { timeo
 
 test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab ref preservation", { timeout: 90000 }, async () => {
   await withBrowser(fixture, async ({ a, cliWithEnv, url, temp }) => {
-    // AGENT_WEB_SESSION_ID works without CODEX_THREAD_ID; missing both fails.
+    // Session ID resolution works across env vars and tmux fallback; missing all fails.
     await assert.rejects(cliWithEnv({}, "status"), /AGENT_WEB_SESSION_ID/);
     assert.match(
       await cliWithEnv({ AGENT_WEB_SESSION_ID: "custom-agent-1" }, "status"),
       /session: custom-agent-1/,
     );
+    assert.match(
+      await cliWithEnv({ CODEX_THREAD_ID: "codex-1" }, "status"),
+      /session: codex-1/,
+    );
+    assert.match(
+      await cliWithEnv({ CLAUDE_CODE_SESSION_ID: "claude-1" }, "status"),
+      /session: claude-1/,
+    );
+    assert.match(
+      await cliWithEnv({ ANTIGRAVITY_CONVERSATION_ID: "ag-1" }, "status"),
+      /session: ag-1/,
+    );
+    assert.match(
+      await cliWithEnv({ TMUX: "/tmp/tmux-1000/default,9999,0", TMUX_PANE: "%4" }, "status"),
+      /session: tmux:9999:%4/,
+    );
 
-    // daemon-status reports pipe transport.
+    // daemon-status reports pipe transport and session ID.
     const daemonStatus = await a("daemon-status");
     assert.match(daemonStatus, /transport: pipe/);
+    assert.match(daemonStatus, /session: test-a/);
 
     await a("nav", url);
     await a("wait", "#email", "--state", "visible");
@@ -258,6 +327,46 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
 
     await a("close-session");
   });
+});
+
+test("idle timer is per-session: idle session closes while active session survives", { timeout: 30000 }, async () => {
+  await withBrowser(
+    fixture,
+    async ({ a, b, url, daemonExit }) => {
+      await a("nav", url);
+      await a("wait", "#email", "--state", "visible");
+      await b("nav", url);
+      await b("wait", "#email", "--state", "visible");
+
+      const tabA = (await a("list-tabs")).split(/\s+/)[2];
+      const tabB = (await b("list-tabs")).split(/\s+/)[2];
+      assert.ok(tabA && tabB && tabA !== tabB);
+
+      // Keep session B active past session A's 500ms idle timeout.
+      for (let i = 0; i < 6; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        assert.equal(await b("eval", "document.title"), "Feature Fixture");
+      }
+
+      // Session A should have expired and closed its Chrome tab, while session B stays intact.
+      const daemonStatus = await b("daemon-status");
+      assert.doesNotMatch(daemonStatus, /\btest-a\b/);
+      assert.match(daemonStatus, /\btest-b\b/);
+
+      const targets = JSON.parse(await b("cdp", "browser", "Target.getTargets"));
+      const pageIds = targets.targetInfos.filter((t) => t.type === "page").map((t) => t.targetId);
+      assert.ok(!pageIds.includes(tabA), "expired session A tab should be closed in Chrome");
+      assert.ok(pageIds.includes(tabB), "active session B tab should remain open in Chrome");
+
+      // Once session B also goes idle, the daemon exits on its own.
+      const exited = await Promise.race([
+        daemonExit.then(() => true),
+        new Promise((resolve) => setTimeout(() => resolve(false), 4000)),
+      ]);
+      assert.equal(exited, true);
+    },
+    { extraEnv: { AGENT_WEB_IDLE_TIMEOUT_MS: "500" } },
+  );
 });
 
 test("idle timer pauses while an RPC is in flight and exits after idle", { timeout: 30000 }, async () => {

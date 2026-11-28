@@ -32,8 +32,12 @@ export async function withBrowser(fixture, run, { extraEnv = {} } = {}) {
     ...extraEnv,
   };
   delete env.LISTEN_FDS;
-  delete env.CODEX_THREAD_ID;
   delete env.AGENT_WEB_SESSION_ID;
+  delete env.CODEX_THREAD_ID;
+  delete env.CLAUDE_CODE_SESSION_ID;
+  delete env.ANTIGRAVITY_CONVERSATION_ID;
+  delete env.TMUX;
+  delete env.TMUX_PANE;
 
   const daemon = spawn(process.execPath, ["daemon/browserd.js"], {
     cwd: root,
@@ -44,10 +48,10 @@ export async function withBrowser(fixture, run, { extraEnv = {} } = {}) {
   daemon.stderr.on("data", (data) => (daemonLog += data));
   const daemonExit = once(daemon, "exit");
 
-  async function cli(thread, ...args) {
+  async function cli(session, ...args) {
     const result = await exec(process.execPath, ["bin/agent-web", ...args], {
       cwd: root,
-      env: { ...env, CODEX_THREAD_ID: thread },
+      env: { ...env, AGENT_WEB_SESSION_ID: session },
       timeout: 25000,
     });
     return result.stdout.trim();

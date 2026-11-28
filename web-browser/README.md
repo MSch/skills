@@ -19,10 +19,18 @@ systemctl --user enable --now agent-web-browser.socket
 The systemd service uses `mise exec -- node` if `mise` is in `PATH`, and falls
 back to `node` directly.
 
-Commands require `AGENT_WEB_SESSION_ID` or `CODEX_THREAD_ID` to scope tabs and
-snapshot refs to a session (Codex supplies `CODEX_THREAD_ID` automatically).
-For manual use or other harnesses, export a distinct session ID first, and call
-`close-session` when finished.
+Commands resolve a browser session ID automatically from the first non-empty
+environment variable in this order:
+
+1. `AGENT_WEB_SESSION_ID` (explicit override)
+2. `CODEX_THREAD_ID` (Codex)
+3. `CLAUDE_CODE_SESSION_ID` (Claude Code)
+4. `ANTIGRAVITY_CONVERSATION_ID` (Antigravity)
+5. `TMUX` + `TMUX_PANE` (tmux fallback, scoped as `tmux:<serverPid>:<pane>`)
+
+Tabs and snapshot refs are scoped to that session ID. Outside a supported agent
+or tmux pane, export `AGENT_WEB_SESSION_ID` first, and call `close-session`
+when finished.
 
 Verify:
 

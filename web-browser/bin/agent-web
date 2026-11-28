@@ -207,7 +207,7 @@ async function main() {
     console.log(`transport: ${status.transport || "pipe"}`);
     if (status.chromePid) console.log(`chromePid: ${status.chromePid}`);
     console.log(`profile: ${status.profileDir}`);
-    console.log(`thread: ${status.threadId}`);
+    console.log(`session: ${status.sessionId}`);
     console.log("");
     if (status.clients.length === 0) {
       console.log("No tracked clients");
