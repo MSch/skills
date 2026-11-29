@@ -16,7 +16,7 @@ function usage() {
   console.log("Usage: agent-web [--tab <targetId>] <command> [args]");
   console.log("");
   console.log("Commands:");
-  console.log("  open|nav <url> [--new]");
+  console.log("  open|nav <url> [--new-tab]");
   console.log("  snapshot [--role <role>] [--name <text>] [--text <text>] [--limit <n>]");
   console.log("           [--interactive|--headings|--links|--forms] [--context <n>]");
   console.log("           [--within <ref|selector>]");
@@ -232,15 +232,15 @@ async function main() {
 
   if (command === "nav" || command === "open") {
     const { positionals, flags, tab } = parseCommandArgs(args, {
-      boolFlags: ["--new"],
+      boolFlags: ["--new-tab", "--new"],
       leadingTab,
     });
     selectedTab = tab;
     if (positionals.length !== 1) {
-      throw new Error("Usage: agent-web nav <url> [--new]");
+      throw new Error("Usage: agent-web nav <url> [--new-tab]");
     }
     const url = normalizeUrl(positionals[0]);
-    const newTab = Boolean(flags["--new"]);
+    const newTab = Boolean(flags["--new-tab"] || flags["--new"]);
     const result = await callDaemon("nav", { url, newTab });
     console.log(newTab ? "✓ Opened:" : "✓ Navigated to:", url);
     printDialogs(result);

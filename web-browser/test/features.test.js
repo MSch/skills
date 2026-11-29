@@ -300,11 +300,12 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
     assert.match(promptOut, /Dialog \(prompt\) accepted: "name\?"/);
     assert.equal(await a("eval", "window.promptResult"), "Alice");
 
-    // switch-tab preserves per-tab snapshot refs, and leading `--tab` works before command.
+    // switch-tab preserves per-tab snapshot refs, `--new-tab` opens a new tab, and leading `--tab` works before command.
     const tab1 = (await a("list-tabs")).split(/\s+/)[2];
     await a("snapshot");
     const emailRef = await a("find", "role", "textbox", "ref", "--name", "Email");
-    await a("nav", url, "--new");
+    await assert.rejects(a("nav", url, "--new-tab", "--tab", tab1), /not supported/);
+    await a("nav", url, "--new-tab");
     await a("wait", "#email", "--state", "visible");
     await a("snapshot");
     assert.equal(await a("--tab", tab1, "get", "value", emailRef), "init@example.com");

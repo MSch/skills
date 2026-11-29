@@ -1,6 +1,6 @@
 ---
 name: web-browser
-description: "Allows interacting with web pages by navigating, taking accessibility snapshots, clicking, hovering, filling, typing, scrolling, uploading files, handling JS dialogs, evaluating JavaScript, sending raw CDP commands, taking screenshots, picking elements, and dismissing cookie dialogs. When the agent needs to browse the web, it can use this skill to do so."
+description: "Allows interacting with web pages by navigating, taking accessibility snapshots, clicking, hovering, filling, typing, scrolling, uploading files, handling JS dialogs, evaluating JavaScript, sending raw CDP commands, streaming events over a per-session virtual CDP Unix socket, taking screenshots, picking elements, and dismissing cookie dialogs. When the agent needs to browse the web, it can use this skill to do so."
 license: Stolen from Mario
 ---
 
@@ -41,13 +41,13 @@ starts with `--`.
 
 ```bash
 ./bin/agent-web nav example.com
-./bin/agent-web nav https://example.com --new
+./bin/agent-web nav https://example.com --new-tab
 ```
 
 `open` and `nav` are aliases: reuse the active tab, creating one if needed.
-`--new` creates and selects a new tab. URLs without a scheme default to
-`https://`. Navigation does not wait for page readiness; use `wait` then
-`snapshot`.
+`--new-tab` (alias `--new`) creates and selects a new tab. URLs without a scheme
+default to `https://`. Navigation does not wait for page readiness; use `wait`
+then `snapshot`.
 
 ## Snapshot And Actions
 
@@ -237,23 +237,45 @@ Output is raw JSON from CDP. `Target.*` methods (`Target.getTargets`,
 this session so clients never see or disturb other sessions' tabs while still
 sharing Chrome's profile and cookies.
 
-Use `cdp-endpoint` to obtain a per-session virtual CDP Unix socket (`0600`)
-multiplexed over the daemon's single Chrome pipe:
+### Persistent CDP Endpoint (Events & Scripts)
+
+Use `cdp-endpoint` whenever you need a **persistent CDP WebSocket**—for example
+to stream console logs, uncaught exceptions, or `Network.*` traffic while pages
+run, record traces, or drive a multi-step flow from a Node/Python script without
+shell-quoting individual CLI calls:
 
 ```bash
 SOCK="$(./bin/agent-web cdp-endpoint)"
 curl --unix-socket "$SOCK" http://localhost/json/list
-# WebSocket URLs on that Unix socket:
-#   ws+unix://$SOCK:/devtools/browser
-#   ws+unix://$SOCK:/devtools/page/<targetId>
-./bin/agent-web cdp-endpoint --close
+./bin/agent-web cdp-endpoint --json   # prints { socketPath, browserWsUrl }
+./bin/agent-web cdp-endpoint --close  # close & unlink this session's socket
 ```
 
-The virtual CDP socket exposes standard `/json/version`, `/json/list`,
-`/json/new`, `/json/close/<id>`, `/devtools/browser`, and
-`/devtools/page/<id>` endpoints scoped strictly to this session's targets and
-events. Active WebSocket connections keep the session alive; `close-session`
-(or session idle cleanup) closes and unlinks the endpoint.
+The returned `0600` Unix socket speaks standard CDP HTTP + WebSocket
+(`/json/version`, `/json/list`, `/json/new`, `/json/close/<id>`,
+`/devtools/browser`, and `/devtools/page/<targetId>`), scoped strictly to this
+session's targets and events while sharing Chrome's cookies/profile.
+
+Connect directly from Node (`ws` is already installed in this skill directory;
+note the `:` between the socket path and the WS route in `ws+unix://`):
+
+```js
+import WebSocket from "ws";
+
+// Page-scoped (no sessionId needed) — or use :/devtools/browser for multi-tab
+const ws = new WebSocket(`ws+unix://${sock}:/devtools/page/${targetId}`);
+ws.on("open", () => {
+  ws.send(JSON.stringify({ id: 1, method: "Runtime.enable" }));
+  ws.send(JSON.stringify({ id: 2, method: "Network.enable" }));
+});
+ws.on("message", (data) => console.log(data.toString()));
+```
+
+A `cdp-endpoint` WebSocket coexists with normal CLI commands in the same
+session (e.g., stream `Network`/`Runtime` events on the socket while running
+`agent-web click` or `agent-web nav`). Active WebSocket connections keep the
+session alive; `close-session` or session idle cleanup tears down and unlinks
+the socket.
 
 ## Screenshot
 
@@ -292,7 +314,7 @@ commands (navigation, snapshots, actions, scroll, upload, dialog, waits, eval,
 screenshots, picking, cookie dismissal, close, or active-tab CDP) to target an
 owned tab without changing the default active tab. Refs belong to that tab's
 snapshot; use the same `--tab` for subsequent ref actions. Not supported with
-`--new`, `cdp browser`, `cdp target`, or session/tab-management commands.
+`--new-tab` (`--new`), `cdp browser`, `cdp target`, or session/tab-management commands.
 
 ## Let The User Pick Elements
 
