@@ -12,7 +12,7 @@ export class CDP {
     this.callbacks = new Map();
     this.eventHandlers = new Map();
     this.anyHandlers = new Set();
-    this._buffer = Buffer.alloc(0);
+    this._chunks = [];
 
     readStream.on("data", (chunk) => {
       this._onData(chunk);
@@ -36,20 +36,24 @@ export class CDP {
   }
 
   _onData(chunk) {
-    const buf = this._buffer.length > 0 ? Buffer.concat([this._buffer, chunk]) : chunk;
     let start = 0;
-    let nullIndex = buf.indexOf(0, start);
+    let nullIndex = chunk.indexOf(0, start);
 
     while (nullIndex !== -1) {
-      if (nullIndex > start) {
-        const slice = buf.subarray(start, nullIndex).toString("utf8");
-        this._dispatchRaw(slice);
+      if (this._chunks.length > 0) {
+        this._chunks.push(chunk.subarray(start, nullIndex));
+        const message = Buffer.concat(this._chunks);
+        this._chunks.length = 0;
+        this._dispatchRaw(message.toString("utf8"));
+      } else if (nullIndex > start) {
+        this._dispatchRaw(chunk.toString("utf8", start, nullIndex));
       }
       start = nullIndex + 1;
-      nullIndex = buf.indexOf(0, start);
+      nullIndex = chunk.indexOf(0, start);
     }
 
-    this._buffer = start < buf.length ? Buffer.from(buf.subarray(start)) : Buffer.alloc(0);
+    // Keep fragments until the delimiter so large replies are assembled only once.
+    if (start < chunk.length) this._chunks.push(chunk.subarray(start));
   }
 
   _dispatchRaw(raw) {
@@ -79,6 +83,7 @@ export class CDP {
   _handleClose(error) {
     if (this.closed) return;
     this.closed = true;
+    this._chunks.length = 0;
     for (const { reject } of this.callbacks.values()) {
       reject(error);
     }
@@ -89,6 +94,7 @@ export class CDP {
   _handleError(error) {
     if (this.closed) return;
     this.closed = true;
+    this._chunks.length = 0;
     for (const { reject } of this.callbacks.values()) {
       reject(error);
     }
@@ -272,6 +278,7 @@ export class CDP {
 
   close() {
     this.closed = true;
+    this._chunks.length = 0;
     try {
       this.writeStream.end();
     } catch {
