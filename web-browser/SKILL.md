@@ -12,17 +12,20 @@ socket-activated browser daemon on demand (which launches Chrome over a private
 
 Install notes are in `README.md`.
 
-A session ID is required and resolved from the first non-empty environment
-variable in order: `AGENT_WEB_SESSION_ID`, `CODEX_THREAD_ID`,
-`CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, or the current tmux
-pane (`TMUX` + `TMUX_PANE` as `tmux:<serverPid>:<pane>`). Each session (including each
+A session ID is required and resolved from the first non-empty source in order:
+`AGENT_WEB_SESSION_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`,
+`ANTIGRAVITY_CONVERSATION_ID`, or the current tmux pane's systemd scope
+(`TMUX` + `TMUX_PANE` + `tmux-spawn-<uuid>.scope` in `/proc/self/cgroup`,
+scoped as `tmux-scope:<uuid>` with `pidfd` monitoring of the pane root process
+for automatic cleanup when the pane closes). Each session (including each
 isolated subagent or tmux pane) has its own tabs, active tab, and per-tab
-snapshot refs. Commands without a session ID fail rather than share a fallback
-session. Use `close-session` when finished; task completion does not
-automatically close tabs. Each session expires after 10 minutes without
-commands by default (`AGENT_WEB_IDLE_TIMEOUT_MS`, per session, paused while
-that session has commands in flight), closing its tabs; the daemon exits once
-no active sessions remain.
+snapshot refs. Commands without a valid session fail rather than share a
+fallback session. Use `close-session` when finished (it is a no-op if the
+daemon is not running); agent task completion does not automatically close
+tabs. Each session expires after 10 minutes without commands by default
+(`AGENT_WEB_IDLE_TIMEOUT_MS`, per session, paused while that session has
+commands in flight), closing its tabs; the daemon exits once no active sessions
+remain.
 
 Note on shared profile & iframes: all sessions share one Chrome profile
 (`~/.cache/agent-web/profile`), so cookies and login state persist across
@@ -346,3 +349,4 @@ found.
 
 `status` reports this session ID, tab count, and active URL. `daemon-status`
 reports Chrome connectivity/transport/PID/profile and all tracked sessions.
+Neither command starts the daemon if it is stopped.

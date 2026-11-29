@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { serializeResult } from "../lib/rpc-handlers.js";
-import { resolveSessionId } from "../lib/daemon-rpc.js";
+import {
+  callDaemon,
+  daemonPidPath,
+  resolveSessionContext,
+  resolveSessionId,
+} from "../lib/daemon-rpc.js";
+import { readProcStat } from "../lib/pidfd-watch.js";
 import { buildSnapshot } from "../lib/snapshot.js";
 import { keyDescription } from "../lib/interactions.js";
 import { PICK_SCRIPT } from "../lib/page-scripts.js";
@@ -79,32 +87,80 @@ test("buildSnapshot formats header, values, and AX states", () => {
   );
 });
 
-test("resolveSessionId honors precedence across agent env vars and tmux fallback", () => {
-  assert.throws(() => resolveSessionId({}), /AGENT_WEB_SESSION_ID/);
-  assert.throws(() => resolveSessionId({ AGENT_WEB_SESSION_ID: "   " }), /AGENT_WEB_SESSION_ID/);
+test("resolveSessionContext honors precedence and strictly asserts tmux scope + pane root", () => {
+  assert.throws(() => resolveSessionContext({}), /AGENT_WEB_SESSION_ID/);
+  assert.throws(() => resolveSessionContext({ AGENT_WEB_SESSION_ID: "   " }), /AGENT_WEB_SESSION_ID/);
 
-  assert.equal(
-    resolveSessionId({
-      TMUX: "/tmp/tmux-1000/default,12345,0",
-      TMUX_PANE: "%7",
-    }),
-    "tmux:12345:%7",
+  const scopeUuid = "11111111-2222-3333-4444-555555555555";
+  const scopePath = `/user.slice/user-1000.slice/user@1000.service/app-tmux.slice/tmux-spawn-${scopeUuid}.scope`;
+  const fakeProc = {
+    selfPid: 500,
+    readCgroup: (pid) => {
+      if (pid === 500 || pid === 400 || pid === 300) return scopePath;
+      return "/user.slice/user-1000.slice/user@1000.service/tmux.service";
+    },
+    readStat: (pid) => {
+      if (pid === 500) return { pid: 500, ppid: 400, startTime: "5000" };
+      if (pid === 400) return { pid: 400, ppid: 300, startTime: "4000" };
+      if (pid === 300) return { pid: 300, ppid: 12345, startTime: "3000" };
+      return null;
+    },
+  };
+
+  assert.deepEqual(
+    resolveSessionContext(
+      {
+        TMUX: "/tmp/tmux-1000/default,12345,0",
+        TMUX_PANE: "%7",
+      },
+      fakeProc,
+    ),
+    {
+      sessionId: `tmux-scope:${scopeUuid}`,
+      ownerPid: { pid: 300, startTime: "3000" },
+    },
   );
-  assert.throws(() => resolveSessionId({ TMUX_PANE: "%7" }), /TMUX_PANE is set without a valid TMUX/);
+
+  // Strict tmux assertions: missing TMUX, malformed TMUX, missing TMUX_PANE, missing scope, missing pane root.
   assert.throws(
-    () => resolveSessionId({ TMUX: "/tmp/tmux-1000/default", TMUX_PANE: "%7" }),
-    /TMUX_PANE is set without a valid TMUX/,
+    () => resolveSessionContext({ TMUX_PANE: "%7" }, fakeProc),
+    /TMUX environment variable is missing or invalid/,
   );
   assert.throws(
-    () => resolveSessionId({ TMUX: "/tmp/tmux-1000/default,12345,0" }),
-    /AGENT_WEB_SESSION_ID/,
+    () => resolveSessionContext({ TMUX: "/tmp/tmux-1000/default", TMUX_PANE: "%7" }, fakeProc),
+    /TMUX environment variable is missing or invalid/,
   );
+  assert.throws(
+    () => resolveSessionContext({ TMUX: "/tmp/tmux-1000/default,12345,0" }, fakeProc),
+    /TMUX_PANE is required/,
+  );
+  assert.throws(
+    () =>
+      resolveSessionContext(
+        { TMUX: "/tmp/tmux-1000/default,12345,0", TMUX_PANE: "%7" },
+        { ...fakeProc, readCgroup: () => "/user.slice/user-1000.slice/session-1.scope" },
+      ),
+    /Expected tmux pane systemd scope/,
+  );
+  assert.throws(
+    () =>
+      resolveSessionContext(
+        { TMUX: "/tmp/tmux-1000/default,99999,0", TMUX_PANE: "%7" },
+        fakeProc,
+      ),
+    /Could not locate tmux pane root process/,
+  );
+
+  // Agent env vars take precedence over tmux without inspecting cgroups.
   assert.equal(
-    resolveSessionId({
-      TMUX: "/tmp/tmux-1000/default,12345,0",
-      TMUX_PANE: "%7",
-      ANTIGRAVITY_CONVERSATION_ID: "ag-conv-1",
-    }),
+    resolveSessionId(
+      {
+        TMUX: "/tmp/tmux-1000/default,12345,0",
+        TMUX_PANE: "%7",
+        ANTIGRAVITY_CONVERSATION_ID: "ag-conv-1",
+      },
+      { selfPid: 500, readCgroup: () => null, readStat: () => null },
+    ),
     "ag-conv-1",
   );
   assert.equal(
@@ -205,10 +261,21 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
       await cliWithEnv({ ANTIGRAVITY_CONVERSATION_ID: "ag-1" }, "status"),
       /session: ag-1/,
     );
-    assert.match(
-      await cliWithEnv({ TMUX: "/tmp/tmux-1000/default,9999,0", TMUX_PANE: "%4" }, "status"),
-      /session: tmux:9999:%4/,
+    await assert.rejects(
+      cliWithEnv({ TMUX: "/tmp/tmux-1000/default,9999,0", TMUX_PANE: "%4" }, "status"),
+      /Expected tmux pane systemd scope/,
     );
+
+    // close-session, status, and daemon-status skip waking a stopped daemon (missing or stale pidfile).
+    const stoppedSocket = join(temp, "stopped.sock");
+    const stoppedEnv = { AGENT_WEB_SESSION_ID: "stopped-session", AGENT_WEB_SOCKET: stoppedSocket };
+    assert.equal(await cliWithEnv(stoppedEnv, "close-session"), "○ No tabs to close");
+    assert.match(await cliWithEnv(stoppedEnv, "status"), /daemon: stopped[\s\S]*session: stopped-session[\s\S]*tabs: 0/);
+    assert.match(await cliWithEnv(stoppedEnv, "daemon-status"), /daemon: stopped[\s\S]*chrome: down[\s\S]*session: stopped-session/);
+    await writeFile(daemonPidPath(stoppedSocket), "99999999\n");
+    assert.equal(await cliWithEnv(stoppedEnv, "close-session"), "○ No tabs to close");
+    assert.match(await cliWithEnv(stoppedEnv, "status"), /daemon: stopped/);
+    assert.match(await cliWithEnv(stoppedEnv, "daemon-status"), /daemon: stopped/);
 
     // daemon-status reports pipe transport and session ID.
     const daemonStatus = await a("daemon-status");
@@ -327,6 +394,61 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
     assert.match(svgInfo, /class: svg-dot/);
 
     await a("close-session");
+  });
+});
+
+test("pidfd owner exit closes that session's tabs immediately without affecting other sessions", { timeout: 30000 }, async () => {
+  await withBrowser(fixture, async ({ b, url, socketPath }) => {
+    await b("nav", url);
+    await b("wait", "#email", "--state", "visible");
+    const tabB = (await b("list-tabs")).split(/\s+/)[2];
+
+    const ownerProc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+      stdio: "ignore",
+    });
+    const ownerExit = once(ownerProc, "exit");
+    const ownerStat = readProcStat(ownerProc.pid);
+    assert.ok(ownerStat, "expected /proc/<pid>/stat for spawned owner process");
+
+    try {
+      const navResult = await callDaemon(
+        "nav",
+        { url },
+        {
+          socketPath,
+          sessionId: "tmux-scope:test-pidfd-owner",
+          ownerPid: { pid: ownerStat.pid, startTime: ownerStat.startTime },
+        },
+      );
+      const tabOwned = navResult.targetId;
+      assert.ok(tabOwned && tabOwned !== tabB);
+      assert.match(await b("daemon-status"), /tmux-scope:test-pidfd-owner/);
+
+      ownerProc.kill("SIGTERM");
+      await ownerExit;
+
+      // Poll briefly for async Target.closeTarget cleanup triggered by pidfd readability.
+      let cleanedUp = false;
+      for (let i = 0; i < 40; i++) {
+        const status = await b("daemon-status");
+        if (!status.includes("tmux-scope:test-pidfd-owner")) {
+          cleanedUp = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.ok(cleanedUp, "session should be removed immediately when owner PID exits");
+
+      const targets = JSON.parse(await b("cdp", "browser", "Target.getTargets"));
+      const pageIds = targets.targetInfos.filter((t) => t.type === "page").map((t) => t.targetId);
+      assert.ok(!pageIds.includes(tabOwned), "exited owner's tab should be closed in Chrome");
+      assert.ok(pageIds.includes(tabB), "unrelated session B tab should remain open");
+    } finally {
+      if (ownerProc.exitCode === null) {
+        ownerProc.kill("SIGKILL");
+        await ownerExit;
+      }
+    }
   });
 });
 

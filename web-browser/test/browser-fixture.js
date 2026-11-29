@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, execFile } from "node:child_process";
+import { spawn, spawnSync, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,9 +7,22 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
+import { callDaemon, isDaemonRunning } from "../lib/daemon-rpc.js";
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL("..", import.meta.url));
+let nativeEnsured = false;
+
+function ensureNative() {
+  if (nativeEnsured) return;
+  const result = spawnSync(process.execPath, ["scripts/ensure-native.js"], {
+    cwd: root,
+    stdio: "inherit",
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, "scripts/ensure-native.js failed");
+  nativeEnsured = true;
+}
 
 async function listen(server) {
   server.listen(0, "127.0.0.1");
@@ -18,6 +31,7 @@ async function listen(server) {
 }
 
 export async function withBrowser(fixture, run, { extraEnv = {} } = {}) {
+  ensureNative();
   const temp = await mkdtemp(join(tmpdir(), "agent-web-test-"));
   const http = createServer((request, response) => {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -73,15 +87,28 @@ export async function withBrowser(fixture, run, { extraEnv = {} } = {}) {
     let ready = false;
     for (let i = 0; i < 50; i++) {
       try {
-        await a("status");
-        ready = true;
-        break;
+        if (isDaemonRunning(env.AGENT_WEB_SOCKET)) {
+          await callDaemon("status", {}, { socketPath: env.AGENT_WEB_SOCKET, sessionId: "test-a" });
+          ready = true;
+          break;
+        }
       } catch {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        // retry until daemon finishes binding
       }
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
     assert.ok(ready, daemonLog);
-    await run({ a, b, cli, cliWithEnv, url, temp, daemon, daemonExit });
+    await run({
+      a,
+      b,
+      cli,
+      cliWithEnv,
+      url,
+      temp,
+      socketPath: env.AGENT_WEB_SOCKET,
+      daemon,
+      daemonExit,
+    });
   } finally {
     daemon.kill("SIGTERM");
     await daemonExit;

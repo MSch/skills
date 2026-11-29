@@ -6,11 +6,14 @@
 export function createSessionStore({
   idleTimeoutMs = 0,
   onSessionIdle = null,
+  watchPid = null,
+  onOwnerPidExit = null,
   log = () => {},
 } = {}) {
   const groups = new Map();
   const targetOwners = new Map();
   const inFlightBySession = new Map();
+  const pidWatchers = new Map();
 
   function hasIdleTimeout() {
     return Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 && typeof onSessionIdle === "function";
@@ -61,10 +64,100 @@ export function createSessionStore({
     return inFlightBySession.get(sessionId) || 0;
   }
 
+  function detachOwnerPid(group) {
+    if (!group?.ownerPid) return;
+    const pid = group.ownerPid;
+    group.ownerPid = null;
+    const entry = pidWatchers.get(pid);
+    if (!entry) return;
+    entry.sessions.delete(group.id);
+    if (entry.sessions.size === 0) {
+      pidWatchers.delete(pid);
+      try {
+        entry.watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function attachOwnerPid(sessionId, ownerPid) {
+    if (!ownerPid) return;
+    if (
+      typeof ownerPid !== "object" ||
+      !Number.isInteger(ownerPid.pid) ||
+      ownerPid.pid <= 0 ||
+      typeof ownerPid.startTime !== "string" ||
+      !/^\d+$/.test(ownerPid.startTime)
+    ) {
+      throw new Error("ownerPid must include positive integer pid and numeric startTime");
+    }
+    if (typeof watchPid !== "function" || typeof onOwnerPidExit !== "function") {
+      throw new Error("PID watcher is not configured on session store");
+    }
+
+    const group = groups.get(sessionId);
+    if (!group) return;
+
+    const { pid, startTime } = ownerPid;
+    if (group.ownerPid === pid) {
+      const existing = pidWatchers.get(pid);
+      if (existing && existing.startTime === startTime) return;
+      detachOwnerPid(group);
+    } else if (group.ownerPid) {
+      detachOwnerPid(group);
+    }
+
+    let entry = pidWatchers.get(pid);
+    if (entry && entry.startTime !== startTime) {
+      pidWatchers.delete(pid);
+      for (const id of entry.sessions) {
+        const g = groups.get(id);
+        if (g && g.ownerPid === pid) g.ownerPid = null;
+      }
+      try {
+        entry.watcher.close();
+      } catch {
+        // ignore
+      }
+      entry = null;
+    }
+
+    if (!entry) {
+      const sessions = new Set();
+      const watcher = watchPid(pid, startTime, (err) => {
+        if (pidWatchers.get(pid)?.watcher !== watcher) return;
+        pidWatchers.delete(pid);
+        const affected = Array.from(sessions);
+        for (const id of affected) {
+          const g = groups.get(id);
+          if (g && g.ownerPid === pid) g.ownerPid = null;
+        }
+        Promise.resolve(onOwnerPidExit(pid, affected, err)).catch((cleanupErr) => {
+          log(`owner pid ${pid} exit cleanup failed:`, cleanupErr.message);
+        });
+      });
+      entry = { watcher, startTime, sessions };
+      pidWatchers.set(pid, entry);
+    }
+
+    entry.sessions.add(sessionId);
+    group.ownerPid = pid;
+  }
+
   function clear() {
     targetOwners.clear();
+    for (const entry of pidWatchers.values()) {
+      try {
+        entry.watcher.close();
+      } catch {
+        // ignore
+      }
+    }
+    pidWatchers.clear();
     for (const group of groups.values()) {
       clearSessionTimer(group);
+      group.ownerPid = null;
       group.targets.clear();
       group.childTargets.clear();
       group.browserContexts.clear();
@@ -84,6 +177,7 @@ export function createSessionStore({
         activeTargetId: null,
         tabStates: new Map(),
         idleTimer: null,
+        ownerPid: null,
       });
     }
     return groups.get(sessionId);
@@ -242,6 +336,7 @@ export function createSessionStore({
     if (!group) return 0;
 
     clearSessionTimer(group);
+    detachOwnerPid(group);
     const targetIds = Array.from(group.targets);
     const childIds = Array.from(group.childTargets);
     const contextIds = Array.from(group.browserContexts);
@@ -287,6 +382,7 @@ export function createSessionStore({
     beginRequest,
     endRequest,
     inFlightCount,
+    attachOwnerPid,
     clear,
     getGroup,
     peekGroup,

@@ -1,9 +1,14 @@
 #!/usr/bin/env node
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
-import { callDaemon as sendDaemon } from "../lib/daemon-rpc.js";
+import {
+  callDaemon as sendDaemon,
+  defaultSocketPath,
+  isDaemonRunning,
+  resolveSessionContext,
+} from "../lib/daemon-rpc.js";
 
 const SCROLL_DIRECTIONS = new Set(["up", "down", "left", "right", "top", "bottom"]);
 
@@ -188,6 +193,14 @@ async function main() {
     const { positionals, tab } = parseCommandArgs(args, { leadingTab });
     selectedTab = tab;
     if (positionals.length > 0) throw new Error(`Unexpected argument: ${positionals[0]}`);
+    const { sessionId } = resolveSessionContext();
+    if (!isDaemonRunning()) {
+      console.log("ok: yes");
+      console.log("daemon: stopped");
+      console.log(`session: ${sessionId}`);
+      console.log("tabs: 0");
+      return;
+    }
     const status = await callDaemon("status", {}, { timeout: 10000 });
     console.log(`ok: ${status.ok ? "yes" : "no"}`);
     console.log(`session: ${status.session}`);
@@ -200,6 +213,15 @@ async function main() {
     const { positionals, tab } = parseCommandArgs(args, { leadingTab });
     selectedTab = tab;
     if (positionals.length > 0) throw new Error(`Unexpected argument: ${positionals[0]}`);
+    const { sessionId } = resolveSessionContext();
+    if (!isDaemonRunning()) {
+      const socketPath = defaultSocketPath();
+      console.log("daemon: stopped");
+      console.log(`socket: ${existsSync(socketPath) ? "ready" : "missing"} (${socketPath})`);
+      console.log("chrome: down");
+      console.log(`session: ${sessionId}`);
+      return;
+    }
     const status = await callDaemon("daemonStatus", {}, { timeout: 10000 });
     console.log("socket: ok");
     console.log(
@@ -603,6 +625,11 @@ async function main() {
     const { positionals, tab } = parseCommandArgs(args, { leadingTab });
     selectedTab = tab;
     if (positionals.length > 0) throw new Error(`Unexpected argument: ${positionals[0]}`);
+    resolveSessionContext();
+    if (!isDaemonRunning()) {
+      console.log("○ No tabs to close");
+      return;
+    }
     const result = await callDaemon("closeSession", {}, { timeout: 30000 });
     console.log(
       result.closed > 0

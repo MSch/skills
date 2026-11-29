@@ -2,7 +2,7 @@
 Description=Agent Web Browser daemon
 
 [Service]
-ExecStart=/bin/sh -lc 'unit="$(readlink -f "$(systemctl --user show -P FragmentPath agent-web-browser.service)")"; root="$(dirname "$(dirname "$unit")")"; cd "$root" && if command -v mise >/dev/null 2>&1; then exec mise exec -- node daemon/browserd.js; else exec node daemon/browserd.js; fi'
+ExecStart=/bin/sh -lc 'unit="$(readlink -f "$(systemctl --user show -P FragmentPath agent-web-browser.service)")"; root="$(dirname "$(dirname "$unit")")"; cd "$root" && if command -v mise >/dev/null 2>&1; then mise exec -- node scripts/ensure-native.js && exec mise exec -- node daemon/browserd.js; else node scripts/ensure-native.js && exec node daemon/browserd.js; fi'
 Environment=AGENT_WEB_IDLE_TIMEOUT_MS=600000
 NoNewPrivileges=yes
 KillMode=control-group

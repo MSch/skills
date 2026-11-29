@@ -1,14 +1,7 @@
+import { readFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
-
-export function defaultSocketPath() {
-  if (process.env.AGENT_WEB_SOCKET) return process.env.AGENT_WEB_SOCKET;
-  const runtimeDir = process.env.XDG_RUNTIME_DIR;
-  if (!runtimeDir) {
-    throw new Error("XDG_RUNTIME_DIR is not set; cannot locate agent-web socket");
-  }
-  return join(runtimeDir, "agent-web", "browser.sock");
-}
+import { readProcStat } from "./pidfd-watch.js";
 
 const SESSION_ENV_VARS = [
   "AGENT_WEB_SESSION_ID",
@@ -17,20 +10,120 @@ const SESSION_ENV_VARS = [
   "ANTIGRAVITY_CONVERSATION_ID",
 ];
 
-export function resolveSessionId(env = process.env) {
+const TMUX_SCOPE_RE = /\/tmux-spawn-([0-9a-f-]+)\.scope$/i;
+
+export function defaultSocketPath(env = process.env) {
+  if (env.AGENT_WEB_SOCKET) return env.AGENT_WEB_SOCKET;
+  const runtimeDir = env.XDG_RUNTIME_DIR;
+  if (!runtimeDir) {
+    throw new Error("XDG_RUNTIME_DIR is not set; cannot locate agent-web socket");
+  }
+  return join(runtimeDir, "agent-web", "browser.sock");
+}
+
+export function daemonPidPath(socketPath = defaultSocketPath()) {
+  return `${socketPath}.pid`;
+}
+
+export function isDaemonRunning(socketPath = defaultSocketPath()) {
+  let text;
+  try {
+    text = readFileSync(daemonPidPath(socketPath), "utf8").trim();
+  } catch {
+    return false;
+  }
+  if (!/^\d+$/.test(text)) return false;
+  const pid = Number(text);
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
+export function readUnifiedCgroup(pid) {
+  let text;
+  try {
+    text = readFileSync(`/proc/${pid}/cgroup`, "utf8");
+  } catch {
+    return null;
+  }
+  for (const line of text.trim().split("\n")) {
+    const firstColon = line.indexOf(":");
+    const secondColon = line.indexOf(":", firstColon + 1);
+    if (firstColon === -1 || secondColon === -1) continue;
+    const hierarchy = line.slice(0, firstColon);
+    const controllers = line.slice(firstColon + 1, secondColon);
+    const path = line.slice(secondColon + 1).trim();
+    if (hierarchy === "0" && controllers === "") return path || null;
+  }
+  return null;
+}
+
+const DEFAULT_PROC = {
+  get selfPid() {
+    return process.pid;
+  },
+  readCgroup: readUnifiedCgroup,
+  readStat: readProcStat,
+};
+
+export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
   for (const name of SESSION_ENV_VARS) {
     const value = env[name]?.trim();
-    if (value) return value;
+    if (value) return { sessionId: value, ownerPid: null };
   }
 
-  const tmuxPane = env.TMUX_PANE?.trim();
-  if (tmuxPane) {
-    const tmuxParts = (env.TMUX || "").trim().split(",");
-    const serverPid = tmuxParts.length >= 3 ? tmuxParts[tmuxParts.length - 2].trim() : "";
-    if (!/^\d+$/.test(serverPid)) {
-      throw new Error("TMUX_PANE is set without a valid TMUX environment variable");
+  const rawTmux = env.TMUX?.trim() || "";
+  const rawTmuxPane = env.TMUX_PANE?.trim() || "";
+  if (rawTmux || rawTmuxPane) {
+    const tmuxParts = rawTmux.split(",");
+    const serverPidStr = tmuxParts.length >= 3 ? tmuxParts[tmuxParts.length - 2].trim() : "";
+    if (!rawTmux || !/^\d+$/.test(serverPidStr)) {
+      throw new Error(
+        "TMUX environment variable is missing or invalid; both TMUX and TMUX_PANE are required in tmux",
+      );
     }
-    return `tmux:${serverPid}:${tmuxPane}`;
+    if (!rawTmuxPane) {
+      throw new Error("TMUX_PANE is required when running inside tmux");
+    }
+
+    const scopePath = proc.readCgroup(proc.selfPid);
+    const scopeMatch = scopePath && TMUX_SCOPE_RE.exec(scopePath);
+    if (!scopeMatch) {
+      throw new Error(
+        `Expected tmux pane systemd scope (tmux-spawn-<uuid>.scope) in /proc/self/cgroup (got ${scopePath ?? "none"}); ensure tmux is built with systemd cgroup support`,
+      );
+    }
+
+    const serverPid = Number(serverPidStr);
+    const visited = new Set();
+    let pid = proc.selfPid;
+    let paneRoot = null;
+
+    while (Number.isInteger(pid) && pid > 1 && !visited.has(pid)) {
+      visited.add(pid);
+      if (proc.readCgroup(pid) !== scopePath) break;
+      const stat = proc.readStat(pid);
+      if (!stat) break;
+      if (stat.ppid === serverPid) {
+        paneRoot = { pid: stat.pid, startTime: stat.startTime };
+        break;
+      }
+      pid = stat.ppid;
+    }
+
+    if (!paneRoot) {
+      throw new Error(
+        `Could not locate tmux pane root process (ppid=${serverPid}) inside ${scopePath}`,
+      );
+    }
+
+    return {
+      sessionId: `tmux-scope:${scopeMatch[1]}`,
+      ownerPid: paneRoot,
+    };
   }
 
   throw new Error(
@@ -38,15 +131,22 @@ export function resolveSessionId(env = process.env) {
   );
 }
 
+export function resolveSessionId(env = process.env, proc = DEFAULT_PROC) {
+  return resolveSessionContext(env, proc).sessionId;
+}
+
 export function callDaemon(method, params = {}, options = {}) {
-  const sessionId = options.sessionId || resolveSessionId();
+  const context = options.sessionId
+    ? { sessionId: options.sessionId, ownerPid: options.ownerPid ?? null }
+    : resolveSessionContext();
   const socketPath = options.socketPath || defaultSocketPath();
   const timeout = options.timeout ?? 45000;
   const request = {
     id: 1,
     method,
     params,
-    sessionId,
+    sessionId: context.sessionId,
+    ...(context.ownerPid ? { ownerPid: context.ownerPid } : {}),
   };
 
   return new Promise((resolve, reject) => {

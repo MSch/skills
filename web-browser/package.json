@@ -1,6 +1,9 @@
 {
   "type": "module",
   "packageManager": "pnpm@12.23.0",
+  "scripts": {
+    "ensure:native": "node scripts/ensure-native.js"
+  },
   "bin": {
     "agent-web": "./bin/agent-web"
   },

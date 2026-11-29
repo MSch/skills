@@ -7,32 +7,38 @@ per-user daemon, and can multiplex session-scoped virtual CDP Unix sockets
 
 ## Install
 
-Requires Node.js (22+), `pnpm`, and `google-chrome-stable`, `google-chrome`,
-`chromium`, or `chromium-browser` in `PATH` (or set `BROWSER_BIN`).
+Requires Node.js (22+), `pnpm`, a C compiler (`cc`) for the native `pidfd`
+watcher addon, and `google-chrome-stable`, `google-chrome`, `chromium`, or
+`chromium-browser` in `PATH` (or set `BROWSER_BIN`).
 
 From this directory:
 
 ```bash
 pnpm install
+pnpm run ensure:native
 systemctl --user link "$PWD/systemd/agent-web-browser.socket" "$PWD/systemd/agent-web-browser.service"
 systemctl --user enable --now agent-web-browser.socket
 ```
 
-The systemd service uses `mise exec -- node` if `mise` is in `PATH`, and falls
-back to `node` directly.
+The systemd service builds `build/Release/pidfd_watcher.node` via
+`scripts/ensure-native.js` if needed and uses `mise exec -- node` when `mise`
+is in `PATH` (or `node` directly otherwise).
 
 Commands resolve a browser session ID automatically from the first non-empty
-environment variable in this order:
+source in this order:
 
 1. `AGENT_WEB_SESSION_ID` (explicit override)
 2. `CODEX_THREAD_ID` (Codex)
 3. `CLAUDE_CODE_SESSION_ID` (Claude Code)
 4. `ANTIGRAVITY_CONVERSATION_ID` (Antigravity)
-5. `TMUX` + `TMUX_PANE` (tmux fallback, scoped as `tmux:<serverPid>:<pane>`)
+5. tmux pane systemd scope (`TMUX` + `TMUX_PANE` + `tmux-spawn-<uuid>.scope`
+   in `/proc/self/cgroup`, scoped as `tmux-scope:<uuid>` and watched via
+   `pidfd` on the pane root process so closing the pane immediately closes its
+   tabs)
 
 Tabs and snapshot refs are scoped to that session ID. Outside a supported agent
 or tmux pane, export `AGENT_WEB_SESSION_ID` first, and call `close-session`
-when finished.
+when finished (no-op without waking the daemon when `browserd` is not running).
 
 Verify:
 
