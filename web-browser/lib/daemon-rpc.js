@@ -3,11 +3,10 @@ import net from "node:net";
 import { join } from "node:path";
 import { readProcStat } from "./pidfd-watch.js";
 
-const SESSION_ENV_VARS = [
+const SIMPLE_SESSION_ENV_VARS = [
   "AGENT_WEB_SESSION_ID",
   "CODEX_THREAD_ID",
   "CLAUDE_CODE_SESSION_ID",
-  "ANTIGRAVITY_CONVERSATION_ID",
 ];
 
 const TMUX_SCOPE_RE = /\/tmux-spawn-([0-9a-f-]+)\.scope$/i;
@@ -70,9 +69,29 @@ const DEFAULT_PROC = {
 };
 
 export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
-  for (const name of SESSION_ENV_VARS) {
+  for (const name of SIMPLE_SESSION_ENV_VARS) {
     const value = env[name]?.trim();
-    if (value) return { sessionId: value, ownerPid: null };
+    if (value) return { sessionId: value, owner: null };
+  }
+
+  const antigravityConversationId = env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+  if (antigravityConversationId) {
+    const lsAddress = env.ANTIGRAVITY_LS_ADDRESS?.trim();
+    const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+    if (!lsAddress || !csrfToken) {
+      throw new Error(
+        "ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN are required when ANTIGRAVITY_CONVERSATION_ID is set",
+      );
+    }
+    return {
+      sessionId: antigravityConversationId,
+      owner: {
+        type: "antigravity",
+        conversationId: antigravityConversationId,
+        lsAddress,
+        csrfToken,
+      },
+    };
   }
 
   const rawTmux = env.TMUX?.trim() || "";
@@ -108,7 +127,7 @@ export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
       const stat = proc.readStat(pid);
       if (!stat) break;
       if (stat.ppid === serverPid) {
-        paneRoot = { pid: stat.pid, startTime: stat.startTime };
+        paneRoot = { type: "pid", pid: stat.pid, startTime: stat.startTime };
         break;
       }
       pid = stat.ppid;
@@ -122,7 +141,7 @@ export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
 
     return {
       sessionId: `tmux-scope:${scopeMatch[1]}`,
-      ownerPid: paneRoot,
+      owner: paneRoot,
     };
   }
 
@@ -137,7 +156,7 @@ export function resolveSessionId(env = process.env, proc = DEFAULT_PROC) {
 
 export function callDaemon(method, params = {}, options = {}) {
   const context = options.sessionId
-    ? { sessionId: options.sessionId, ownerPid: options.ownerPid ?? null }
+    ? { sessionId: options.sessionId, owner: options.owner ?? null }
     : resolveSessionContext();
   const socketPath = options.socketPath || defaultSocketPath();
   const timeout = options.timeout ?? 45000;
@@ -146,7 +165,7 @@ export function callDaemon(method, params = {}, options = {}) {
     method,
     params,
     sessionId: context.sessionId,
-    ...(context.ownerPid ? { ownerPid: context.ownerPid } : {}),
+    ...(context.owner ? { owner: context.owner } : {}),
   };
 
   return new Promise((resolve, reject) => {

@@ -15,10 +15,10 @@ Install notes are in `README.md`.
 Each session has its own tabs, active tab, and per-tab snapshot refs.
 Use `close-session` when finished (it is a no-op if the
 daemon is not running); agent task completion does not automatically close
-tabs. Each session expires after 10 minutes without commands by default
-(`AGENT_WEB_IDLE_TIMEOUT_MS`, per session, paused while that session has
-commands in flight), closing its tabs; the daemon exits once no active sessions
-remain.
+tabs. Each session expires after 10 minutes without commands or host-reported
+conversation activity by default (`AGENT_WEB_IDLE_TIMEOUT_MS`, per session,
+paused while commands or an active agent turn are in flight), closing its tabs;
+the daemon exits once no active sessions remain.
 
 Note on shared profile & iframes: all sessions share one Chrome profile
 (`~/.cache/agent-web/profile`), so cookies and login state persist across

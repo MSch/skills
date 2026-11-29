@@ -329,14 +329,14 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
         return { closed: cdpMux.closeEndpoint(clientSessionId) };
       }
       sessionStore.getGroup(clientSessionId);
-      if (request.ownerPid) sessionStore.attachOwnerPid(clientSessionId, request.ownerPid);
+      if (request.owner) sessionStore.attachOwner(clientSessionId, request.owner);
       const cdp = await chromeManager.ensure();
       cdpMux.bindChrome(cdp);
       return cdpMux.ensureEndpoint(clientSessionId);
     }
 
     const owner = sessionStore.getGroup(clientSessionId);
-    if (request.ownerPid) sessionStore.attachOwnerPid(clientSessionId, request.ownerPid);
+    if (request.owner) sessionStore.attachOwner(clientSessionId, request.owner);
     const cdp = await chromeManager.ensure();
     cdpMux?.bindChrome(cdp);
 

@@ -50,6 +50,8 @@ export async function withBrowser(fixture, run, { extraEnv = {} } = {}) {
   delete env.CODEX_THREAD_ID;
   delete env.CLAUDE_CODE_SESSION_ID;
   delete env.ANTIGRAVITY_CONVERSATION_ID;
+  delete env.ANTIGRAVITY_LS_ADDRESS;
+  delete env.ANTIGRAVITY_CSRF_TOKEN;
   delete env.TMUX;
   delete env.TMUX_PANE;
 

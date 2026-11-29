@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { serializeResult } from "../lib/rpc-handlers.js";
@@ -117,7 +118,29 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
     ),
     {
       sessionId: `tmux-scope:${scopeUuid}`,
-      ownerPid: { pid: 300, startTime: "3000" },
+      owner: { type: "pid", pid: 300, startTime: "3000" },
+    },
+  );
+
+  // Strict Antigravity assertions: LS address and CSRF token are required.
+  assert.throws(
+    () => resolveSessionContext({ ANTIGRAVITY_CONVERSATION_ID: "ag-conv-1" }),
+    /ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN are required/,
+  );
+  assert.deepEqual(
+    resolveSessionContext({
+      ANTIGRAVITY_CONVERSATION_ID: "ag-conv-1",
+      ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:41234",
+      ANTIGRAVITY_CSRF_TOKEN: "tok-123",
+    }),
+    {
+      sessionId: "ag-conv-1",
+      owner: {
+        type: "antigravity",
+        conversationId: "ag-conv-1",
+        lsAddress: "127.0.0.1:41234",
+        csrfToken: "tok-123",
+      },
     },
   );
 
@@ -158,6 +181,8 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
         TMUX: "/tmp/tmux-1000/default,12345,0",
         TMUX_PANE: "%7",
         ANTIGRAVITY_CONVERSATION_ID: "ag-conv-1",
+        ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:41234",
+        ANTIGRAVITY_CSRF_TOKEN: "tok-123",
       },
       { selfPid: 500, readCgroup: () => null, readStat: () => null },
     ),
@@ -166,6 +191,8 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
   assert.equal(
     resolveSessionId({
       ANTIGRAVITY_CONVERSATION_ID: "ag-conv-1",
+      ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:41234",
+      ANTIGRAVITY_CSRF_TOKEN: "tok-123",
       CLAUDE_CODE_SESSION_ID: "claude-sess-1",
     }),
     "claude-sess-1",
@@ -258,7 +285,14 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
       /session: claude-1/,
     );
     assert.match(
-      await cliWithEnv({ ANTIGRAVITY_CONVERSATION_ID: "ag-1" }, "status"),
+      await cliWithEnv(
+        {
+          ANTIGRAVITY_CONVERSATION_ID: "ag-1",
+          ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:41234",
+          ANTIGRAVITY_CSRF_TOKEN: "tok-123",
+        },
+        "status",
+      ),
       /session: ag-1/,
     );
     await assert.rejects(
@@ -397,6 +431,138 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
   });
 });
 
+test("Antigravity liveness probe tracks runState, updateTime, archive, delete, and server exit", { timeout: 30000 }, async () => {
+  const csrfToken = "test-csrf-token";
+  const conversations = new Map();
+  const mockLs = createServer((req, res) => {
+    if (req.url !== "/product.v1.ConversationService/GetConversation" || req.method !== "POST") {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.headers["x-antigravity-csrf-token"] !== csrfToken) {
+      res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ code: "permission_denied" }));
+      return;
+    }
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      const { conversationId } = JSON.parse(body);
+      const conv = conversations.get(conversationId);
+      if (!conv) {
+        res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ code: "not_found" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(conv));
+    });
+  });
+  mockLs.listen(0, "127.0.0.1");
+  await once(mockLs, "listening");
+  const lsAddress = `127.0.0.1:${mockLs.address().port}`;
+
+  async function waitUntilGone(b, sessionId) {
+    for (let i = 0; i < 40; i++) {
+      if (!(await b("daemon-status")).includes(sessionId)) return true;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return false;
+  }
+
+  try {
+    await withBrowser(
+      fixture,
+      async ({ b, cliWithEnv, url }) => {
+        const agEnv = (id) => ({
+          ANTIGRAVITY_CONVERSATION_ID: id,
+          ANTIGRAVITY_LS_ADDRESS: lsAddress,
+          ANTIGRAVITY_CSRF_TOKEN: csrfToken,
+        });
+
+        // Keep unrelated session B alive during checks.
+        await b("nav", url);
+        await b("wait", "#email", "--state", "visible");
+
+        // 1. RUN_STATE_RUNNING keeps session alive well past the 450ms idle timeout.
+        conversations.set("ag-running", {
+          id: "ag-running",
+          annotations: { archived: false },
+          state: { runState: "RUN_STATE_RUNNING", updateTime: new Date().toISOString() },
+        });
+        await cliWithEnv(agEnv("ag-running"), "nav", url);
+        await cliWithEnv(agEnv("ag-running"), "wait", "#email", "--state", "visible");
+        for (let i = 0; i < 5; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 140));
+          await b("status"); // keep B alive too
+        }
+        assert.match(await b("daemon-status"), /\bag-running\b/);
+
+        // 2. Switching to IDLE + bumping updateTime shifts expiry to updateTime + 450ms.
+        conversations.set("ag-running", {
+          id: "ag-running",
+          annotations: { archived: false },
+          state: { runState: "RUN_STATE_IDLE", updateTime: new Date().toISOString() },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        await b("status");
+        conversations.set("ag-running", {
+          id: "ag-running",
+          annotations: { archived: false },
+          state: { runState: "RUN_STATE_IDLE", updateTime: new Date().toISOString() },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        await b("status");
+        assert.match(await b("daemon-status"), /\bag-running\b/, "updateTime should have extended deadline");
+        assert.ok(await waitUntilGone(b, "ag-running"), "idle Antigravity session should expire once updateTime ages out");
+
+        // 3. Archiving closes the session immediately on the next poll (even while idle timeout hasn't elapsed).
+        conversations.set("ag-archived", {
+          id: "ag-archived",
+          annotations: { archived: false },
+          state: { runState: "RUN_STATE_RUNNING", updateTime: new Date().toISOString() },
+        });
+        await cliWithEnv(agEnv("ag-archived"), "nav", url);
+        await cliWithEnv(agEnv("ag-archived"), "wait", "#email", "--state", "visible");
+        const archivedTab = (await cliWithEnv(agEnv("ag-archived"), "list-tabs")).split(/\s+/)[2];
+        conversations.set("ag-archived", {
+          id: "ag-archived",
+          annotations: { archived: true },
+          state: { runState: "RUN_STATE_IDLE", updateTime: new Date().toISOString() },
+        });
+        assert.ok(await waitUntilGone(b, "ag-archived"), "archived conversation should close promptly");
+        const targetsAfterArchive = JSON.parse(await b("cdp", "browser", "Target.getTargets"));
+        assert.ok(
+          !targetsAfterArchive.targetInfos.some((t) => t.targetId === archivedTab),
+          "archived conversation tab should be closed in Chrome",
+        );
+
+        // 4. Deleting (404) closes the session immediately on the next poll.
+        conversations.set("ag-deleted", {
+          id: "ag-deleted",
+          annotations: { archived: false },
+          state: { runState: "RUN_STATE_RUNNING", updateTime: new Date().toISOString() },
+        });
+        await cliWithEnv(agEnv("ag-deleted"), "nav", url);
+        await cliWithEnv(agEnv("ag-deleted"), "wait", "#email", "--state", "visible");
+        conversations.delete("ag-deleted");
+        assert.ok(await waitUntilGone(b, "ag-deleted"), "deleted conversation (404) should close promptly");
+
+        // 5. Server exit (ECONNREFUSED) closes the session on the next poll.
+        conversations.set("ag-lost-ls", {
+          id: "ag-lost-ls",
+          annotations: { archived: false },
+          state: { runState: "RUN_STATE_RUNNING", updateTime: new Date().toISOString() },
+        });
+        await cliWithEnv(agEnv("ag-lost-ls"), "nav", url);
+        await cliWithEnv(agEnv("ag-lost-ls"), "wait", "#email", "--state", "visible");
+        await new Promise((resolve) => mockLs.close(resolve));
+        assert.ok(await waitUntilGone(b, "ag-lost-ls"), "unreachable Antigravity server should close session");
+      },
+      { extraEnv: { AGENT_WEB_IDLE_TIMEOUT_MS: "450", AGENT_WEB_LIVENESS_POLL_MS: "60" } },
+    );
+  } finally {
+    if (mockLs.listening) await new Promise((resolve) => mockLs.close(resolve));
+  }
+});
+
 test("pidfd owner exit closes that session's tabs immediately without affecting other sessions", { timeout: 30000 }, async () => {
   await withBrowser(fixture, async ({ b, url, socketPath }) => {
     await b("nav", url);
@@ -417,7 +583,7 @@ test("pidfd owner exit closes that session's tabs immediately without affecting 
         {
           socketPath,
           sessionId: "tmux-scope:test-pidfd-owner",
-          ownerPid: { pid: ownerStat.pid, startTime: ownerStat.startTime },
+          owner: { type: "pid", pid: ownerStat.pid, startTime: ownerStat.startTime },
         },
       );
       const tabOwned = navResult.targetId;

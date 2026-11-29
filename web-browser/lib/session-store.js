@@ -5,9 +5,11 @@
 
 export function createSessionStore({
   idleTimeoutMs = 0,
-  onSessionIdle = null,
+  livenessPollMs = 30000,
+  onSessionExpired = null,
   watchPid = null,
-  onOwnerPidExit = null,
+  probeOwner = null,
+  validateProbeOwner = null,
   log = () => {},
 } = {}) {
   const groups = new Map();
@@ -16,7 +18,7 @@ export function createSessionStore({
   const pidWatchers = new Map();
 
   function hasIdleTimeout() {
-    return Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 && typeof onSessionIdle === "function";
+    return Number.isFinite(idleTimeoutMs) && idleTimeoutMs > 0 && typeof onSessionExpired === "function";
   }
 
   function clearSessionTimer(group) {
@@ -26,31 +28,133 @@ export function createSessionStore({
     }
   }
 
+  function clearProbeTimer(group) {
+    if (group?.probeTimer) {
+      clearTimeout(group.probeTimer);
+      group.probeTimer = null;
+    }
+  }
+
   function armSessionTimer(sessionId) {
     const group = groups.get(sessionId);
     if (!group) return;
     clearSessionTimer(group);
     if (!hasIdleTimeout()) return;
     if ((inFlightBySession.get(sessionId) || 0) > 0) return;
+    if (group.ownerRunning) return;
+
+    const remainingMs = Math.max(0, group.lastActivityAt + idleTimeoutMs - Date.now());
     group.idleTimer = setTimeout(() => {
       group.idleTimer = null;
       if ((inFlightBySession.get(sessionId) || 0) > 0) return;
-      if (!groups.has(sessionId)) return;
-      Promise.resolve(onSessionIdle(sessionId)).catch((err) => {
+      if (groups.get(sessionId) !== group) return;
+      if (group.probeOwner) {
+        void runProbe(sessionId);
+        return;
+      }
+      Promise.resolve(onSessionExpired(sessionId, `idle for ${idleTimeoutMs}ms`)).catch((err) => {
         log(`idle cleanup failed for ${sessionId}:`, err.message);
       });
-    }, idleTimeoutMs);
+    }, remainingMs);
     group.idleTimer.unref();
+  }
+
+  function scheduleProbe(sessionId) {
+    const group = groups.get(sessionId);
+    if (!group || !group.probeOwner) return;
+    clearProbeTimer(group);
+    if (!Number.isFinite(livenessPollMs) || livenessPollMs <= 0) return;
+    group.probeTimer = setTimeout(() => {
+      group.probeTimer = null;
+      void runProbe(sessionId);
+    }, livenessPollMs);
+    group.probeTimer.unref();
+  }
+
+  async function runProbe(sessionId) {
+    const group = groups.get(sessionId);
+    if (!group || !group.probeOwner) return;
+    if (group.probeInFlight) return group.probeInFlight;
+
+    const owner = group.probeOwner;
+    const promise = (async () => {
+      try {
+        const result = await probeOwner(owner);
+        if (groups.get(sessionId) !== group) return;
+
+        if (!result?.alive) {
+          clearSessionTimer(group);
+          clearProbeTimer(group);
+          await onSessionExpired?.(sessionId, result?.reason || `${owner.type} owner ended`);
+          return;
+        }
+
+        const now = Date.now();
+        if (typeof result.lastActivityAt === "number" && Number.isFinite(result.lastActivityAt)) {
+          group.lastActivityAt = Math.max(
+            group.lastActivityAt,
+            Math.min(result.lastActivityAt, now),
+          );
+        }
+        group.ownerRunning = Boolean(result.running);
+        if (group.ownerRunning) {
+          group.lastActivityAt = Math.max(group.lastActivityAt, now);
+          clearSessionTimer(group);
+        } else if (
+          hasIdleTimeout() &&
+          (inFlightBySession.get(sessionId) || 0) === 0 &&
+          group.lastActivityAt + idleTimeoutMs <= now
+        ) {
+          clearSessionTimer(group);
+          clearProbeTimer(group);
+          await onSessionExpired?.(sessionId, `idle for ${idleTimeoutMs}ms`);
+          return;
+        } else {
+          armSessionTimer(sessionId);
+        }
+      } catch (err) {
+        if (groups.get(sessionId) !== group) return;
+        log(`liveness probe failed for ${sessionId}:`, err.message);
+        group.ownerRunning = false;
+        if (
+          hasIdleTimeout() &&
+          (inFlightBySession.get(sessionId) || 0) === 0 &&
+          group.lastActivityAt + idleTimeoutMs <= Date.now()
+        ) {
+          clearSessionTimer(group);
+          clearProbeTimer(group);
+          await onSessionExpired?.(sessionId, `idle for ${idleTimeoutMs}ms`);
+          return;
+        }
+        armSessionTimer(sessionId);
+      } finally {
+        if (group.probeInFlight === promise) group.probeInFlight = null;
+        if (groups.get(sessionId) === group && group.probeOwner) {
+          scheduleProbe(sessionId);
+        }
+      }
+    })();
+
+    group.probeInFlight = promise;
+    return promise;
   }
 
   function beginRequest(sessionId) {
     if (!sessionId) return;
     inFlightBySession.set(sessionId, (inFlightBySession.get(sessionId) || 0) + 1);
-    clearSessionTimer(groups.get(sessionId));
+    const group = groups.get(sessionId);
+    if (group) {
+      group.lastActivityAt = Math.max(group.lastActivityAt, Date.now());
+      clearSessionTimer(group);
+    }
   }
 
   function endRequest(sessionId) {
     if (!sessionId) return;
+    const group = groups.get(sessionId);
+    if (group) {
+      group.lastActivityAt = Math.max(group.lastActivityAt, Date.now());
+    }
     const next = (inFlightBySession.get(sessionId) || 0) - 1;
     if (next <= 0) {
       inFlightBySession.delete(sessionId);
@@ -92,7 +196,7 @@ export function createSessionStore({
     ) {
       throw new Error("ownerPid must include positive integer pid and numeric startTime");
     }
-    if (typeof watchPid !== "function" || typeof onOwnerPidExit !== "function") {
+    if (typeof watchPid !== "function" || typeof onSessionExpired !== "function") {
       throw new Error("PID watcher is not configured on session store");
     }
 
@@ -133,9 +237,15 @@ export function createSessionStore({
           const g = groups.get(id);
           if (g && g.ownerPid === pid) g.ownerPid = null;
         }
-        Promise.resolve(onOwnerPidExit(pid, affected, err)).catch((cleanupErr) => {
-          log(`owner pid ${pid} exit cleanup failed:`, cleanupErr.message);
-        });
+        if (err) {
+          log(`pidfd watcher error for pid ${pid}:`, err.message);
+          return;
+        }
+        for (const id of affected) {
+          Promise.resolve(onSessionExpired(id, `owner pid ${pid} exited`)).catch((cleanupErr) => {
+            log(`owner pid ${pid} exit cleanup failed for ${id}:`, cleanupErr.message);
+          });
+        }
       });
       entry = { watcher, startTime, sessions };
       pidWatchers.set(pid, entry);
@@ -143,6 +253,27 @@ export function createSessionStore({
 
     entry.sessions.add(sessionId);
     group.ownerPid = pid;
+  }
+
+  function attachOwner(sessionId, owner) {
+    if (!owner) return;
+    if (typeof owner !== "object" || typeof owner.type !== "string") {
+      throw new Error("owner must be an object with a string type");
+    }
+    if (owner.type === "pid") {
+      attachOwnerPid(sessionId, owner);
+      return;
+    }
+    if (typeof probeOwner !== "function" || typeof validateProbeOwner !== "function") {
+      throw new Error("Liveness probe is not configured on session store");
+    }
+    validateProbeOwner(owner);
+    const group = groups.get(sessionId);
+    if (!group) return;
+    group.probeOwner = owner;
+    if (!group.probeTimer && !group.probeInFlight) {
+      scheduleProbe(sessionId);
+    }
   }
 
   function clear() {
@@ -157,7 +288,10 @@ export function createSessionStore({
     pidWatchers.clear();
     for (const group of groups.values()) {
       clearSessionTimer(group);
+      clearProbeTimer(group);
       group.ownerPid = null;
+      group.probeOwner = null;
+      group.ownerRunning = false;
       group.targets.clear();
       group.childTargets.clear();
       group.browserContexts.clear();
@@ -177,7 +311,12 @@ export function createSessionStore({
         activeTargetId: null,
         tabStates: new Map(),
         idleTimer: null,
+        probeTimer: null,
+        probeInFlight: null,
+        lastActivityAt: Date.now(),
+        ownerRunning: false,
         ownerPid: null,
+        probeOwner: null,
       });
     }
     return groups.get(sessionId);
@@ -336,7 +475,10 @@ export function createSessionStore({
     if (!group) return 0;
 
     clearSessionTimer(group);
+    clearProbeTimer(group);
     detachOwnerPid(group);
+    group.probeOwner = null;
+    group.ownerRunning = false;
     const targetIds = Array.from(group.targets);
     const childIds = Array.from(group.childTargets);
     const contextIds = Array.from(group.browserContexts);
@@ -382,7 +524,7 @@ export function createSessionStore({
     beginRequest,
     endRequest,
     inFlightCount,
-    attachOwnerPid,
+    attachOwner,
     clear,
     getGroup,
     peekGroup,

@@ -30,7 +30,10 @@ source in this order:
 1. `AGENT_WEB_SESSION_ID` (explicit override)
 2. `CODEX_THREAD_ID` (Codex)
 3. `CLAUDE_CODE_SESSION_ID` (Claude Code)
-4. `ANTIGRAVITY_CONVERSATION_ID` (Antigravity)
+4. `ANTIGRAVITY_CONVERSATION_ID` (Antigravity; requires `ANTIGRAVITY_LS_ADDRESS`
+   and `ANTIGRAVITY_CSRF_TOKEN`, polled every 30s via `GetConversation` to keep
+   running/recently-updated conversations alive and close tabs immediately on
+   archive, deletion, or server exit)
 5. tmux pane systemd scope (`TMUX` + `TMUX_PANE` + `tmux-spawn-<uuid>.scope`
    in `/proc/self/cgroup`, scoped as `tmux-scope:<uuid>` and watched via
    `pidfd` on the pane root process so closing the pane immediately closes its

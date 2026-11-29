@@ -8,6 +8,7 @@ import { createChromeManager } from "../lib/chrome-launcher.js";
 import { createCdpMux } from "../lib/cdp-mux.js";
 import { daemonPidPath, defaultSocketPath } from "../lib/daemon-rpc.js";
 import { loadPidfdAddon, watchPidExit } from "../lib/pidfd-watch.js";
+import { probeOwnerLiveness, validateProbeOwner } from "../lib/session-liveness.js";
 import { createSessionStore } from "../lib/session-store.js";
 import { createRpcHandler } from "../lib/rpc-handlers.js";
 
@@ -17,6 +18,7 @@ const log = DEBUG ? (...args) => console.error("[browserd]", ...args) : () => {}
 loadPidfdAddon();
 
 const IDLE_TIMEOUT_MS = Number(process.env.AGENT_WEB_IDLE_TIMEOUT_MS ?? 600000);
+const LIVENESS_POLL_MS = Number(process.env.AGENT_WEB_LIVENESS_POLL_MS ?? 30000);
 const HEADLESS = process.env.AGENT_WEB_HEADLESS === "1";
 const HOME = process.env.HOME || homedir();
 const CACHE_ROOT = join(HOME, ".cache", "agent-web");
@@ -31,54 +33,29 @@ let idleTimer = null;
 let inFlightRequests = 0;
 let shuttingDown = false;
 
+async function expireSession(sessionId, reason) {
+  if (shuttingDown) return;
+  cdpMux.closeEndpoint(sessionId);
+  const cdp = chromeManager.existing();
+  const closed = await sessionStore.closeGroupTargets(cdp, sessionId, reason);
+  log(`session ${sessionId} closed (${reason}); closed ${closed} target(s)`);
+  if (
+    sessionStore.listClients().length === 0 &&
+    inFlightRequests === 0 &&
+    cdpMux.activeClientCount() === 0
+  ) {
+    log("no active sessions remaining; exiting");
+    shutdown();
+  }
+}
+
 const sessionStore = createSessionStore({
   idleTimeoutMs: IDLE_TIMEOUT_MS,
-  onSessionIdle: async (sessionId) => {
-    if (shuttingDown) return;
-    if (sessionStore.inFlightCount(sessionId) > 0) return;
-    cdpMux.closeEndpoint(sessionId);
-    const cdp = chromeManager.existing();
-    const closed = await sessionStore.closeGroupTargets(
-      cdp,
-      sessionId,
-      `idle for ${IDLE_TIMEOUT_MS}ms`,
-    );
-    log(`session ${sessionId} idle for ${IDLE_TIMEOUT_MS}ms; closed ${closed} target(s)`);
-    if (
-      sessionStore.listClients().length === 0 &&
-      inFlightRequests === 0 &&
-      cdpMux.activeClientCount() === 0
-    ) {
-      log("no active sessions remaining; exiting");
-      shutdown();
-    }
-  },
+  livenessPollMs: LIVENESS_POLL_MS,
+  onSessionExpired: expireSession,
   watchPid: watchPidExit,
-  onOwnerPidExit: async (pid, sessionIds, err) => {
-    if (shuttingDown) return;
-    if (err) {
-      log(`pidfd watcher error for pid ${pid}:`, err.message);
-      return;
-    }
-    const cdp = chromeManager.existing();
-    for (const sessionId of sessionIds) {
-      cdpMux.closeEndpoint(sessionId);
-      const closed = await sessionStore.closeGroupTargets(
-        cdp,
-        sessionId,
-        `owner pid ${pid} exited`,
-      );
-      log(`owner pid ${pid} exited; closed ${closed} target(s) for ${sessionId}`);
-    }
-    if (
-      sessionStore.listClients().length === 0 &&
-      inFlightRequests === 0 &&
-      cdpMux.activeClientCount() === 0
-    ) {
-      log("no active sessions remaining; exiting");
-      shutdown();
-    }
-  },
+  probeOwner: probeOwnerLiveness,
+  validateProbeOwner,
   log,
 });
 const chromeManager = createChromeManager({
