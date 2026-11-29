@@ -128,6 +128,7 @@ export function createChromeManager({ profileDir, headless = false, onDisconnect
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-features=ProfilePicker",
+      "--disable-blink-features=AutomationControlled",
     ];
     if (headless) args.push("--headless=new");
 
