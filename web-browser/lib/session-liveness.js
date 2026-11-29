@@ -11,9 +11,13 @@
  *   }>
  */
 
+import WebSocket from "ws";
+
 const PROBE_TIMEOUT_MS = 5000;
 
 const UNREACHABLE_CODES = new Set([
+  "ENOENT",
+  "ENOTSOCK",
   "ECONNREFUSED",
   "ECONNRESET",
   "ENOTFOUND",
@@ -84,12 +88,141 @@ async function probeAntigravityOwner(owner) {
   };
 }
 
+function validateCodexOwner(owner) {
+  if (typeof owner.threadId !== "string" || !owner.threadId.trim()) {
+    throw new Error("codex owner requires threadId");
+  }
+  if (typeof owner.controlSocketPath !== "string" || !owner.controlSocketPath.trim()) {
+    throw new Error("codex owner requires controlSocketPath");
+  }
+}
+
+function queryCodexThread(socketPath, threadId) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws+unix://${socketPath}:/`);
+    let settled = false;
+
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+      fn(value);
+    };
+
+    const timer = setTimeout(() => {
+      finish(reject, new Error(`Codex thread/read timed out after ${PROBE_TIMEOUT_MS}ms`));
+    }, PROBE_TIMEOUT_MS);
+    timer.unref();
+
+    ws.on("open", () => {
+      ws.send(
+        JSON.stringify({
+          id: 1,
+          method: "initialize",
+          params: {
+            clientInfo: { name: "agent-web-browserd", version: "1.0" },
+          },
+        }),
+      );
+    });
+
+    ws.on("message", (buf) => {
+      let msg;
+      try {
+        msg = JSON.parse(buf.toString("utf8"));
+      } catch (err) {
+        finish(reject, new Error(`Invalid JSON from Codex app-server: ${err.message}`));
+        return;
+      }
+
+      if (msg.id === 1) {
+        if (msg.error) {
+          finish(reject, new Error(`Codex initialize failed: ${msg.error.message || msg.error.code}`));
+          return;
+        }
+        ws.send(JSON.stringify({ method: "initialized" }));
+        ws.send(
+          JSON.stringify({
+            id: 2,
+            method: "thread/read",
+            params: { threadId, includeTurns: false },
+          }),
+        );
+        return;
+      }
+
+      if (msg.id === 2) {
+        finish(resolve, msg);
+      }
+    });
+
+    ws.on("error", (err) => {
+      finish(reject, err);
+    });
+
+    ws.on("close", () => {
+      finish(reject, new Error("Codex app-server closed connection before thread/read response"));
+    });
+  });
+}
+
+async function probeCodexOwner(owner) {
+  let msg;
+  try {
+    msg = await queryCodexThread(owner.controlSocketPath, owner.threadId);
+  } catch (err) {
+    const code = err?.cause?.code || err?.code;
+    if (code && UNREACHABLE_CODES.has(code)) {
+      return { alive: false, reason: `Codex app-server unreachable (${code})` };
+    }
+    throw err;
+  }
+
+  if (msg.error) {
+    if (msg.error.code === -32600) {
+      return { alive: false, reason: msg.error.message || "Codex thread not found" };
+    }
+    throw new Error(`Codex thread/read failed: ${msg.error.message || msg.error.code}`);
+  }
+
+  const thread = msg.result?.thread;
+  const statusType = thread?.status?.type;
+  if (statusType === "notLoaded") {
+    return { alive: false, reason: "Codex thread not loaded" };
+  }
+
+  const running = statusType === "active";
+  const updatedAtSec = thread?.updatedAt;
+  const lastActivityAt =
+    typeof updatedAtSec === "number" && Number.isFinite(updatedAtSec)
+      ? updatedAtSec * 1000
+      : undefined;
+
+  return {
+    alive: true,
+    running,
+    ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
+  };
+}
+
 const PROBE_PROVIDERS = new Map([
   [
     "antigravity",
     {
       validate: validateAntigravityOwner,
       probe: probeAntigravityOwner,
+    },
+  ],
+  [
+    "codex",
+    {
+      validate: validateCodexOwner,
+      probe: probeCodexOwner,
     },
   ],
 ]);

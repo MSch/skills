@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
+import { WebSocketServer } from "ws";
 import { serializeResult } from "../lib/rpc-handlers.js";
 import {
   callDaemon,
@@ -122,6 +123,30 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
     },
   );
 
+  // Strict Codex assertion: app-server control socket must exist.
+  assert.throws(
+    () =>
+      resolveSessionContext(
+        { CODEX_THREAD_ID: "codex-thread-1", CODEX_HOME: "/tmp/codex-home" },
+        { ...fakeProc, pathExists: () => false },
+      ),
+    /Codex app-server control socket not found/,
+  );
+  assert.deepEqual(
+    resolveSessionContext(
+      { CODEX_THREAD_ID: "codex-thread-1", CODEX_HOME: "/tmp/codex-home" },
+      { ...fakeProc, pathExists: () => true },
+    ),
+    {
+      sessionId: "codex-thread-1",
+      owner: {
+        type: "codex",
+        threadId: "codex-thread-1",
+        controlSocketPath: "/tmp/codex-home/app-server-control/app-server-control.sock",
+      },
+    },
+  );
+
   // Strict Antigravity assertions: LS address and CSRF token are required.
   assert.throws(
     () => resolveSessionContext({ ANTIGRAVITY_CONVERSATION_ID: "ag-conv-1" }),
@@ -198,10 +223,14 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
     "claude-sess-1",
   );
   assert.equal(
-    resolveSessionId({
-      CLAUDE_CODE_SESSION_ID: "claude-sess-1",
-      CODEX_THREAD_ID: "codex-thread-1",
-    }),
+    resolveSessionId(
+      {
+        CLAUDE_CODE_SESSION_ID: "claude-sess-1",
+        CODEX_THREAD_ID: "codex-thread-1",
+        CODEX_HOME: "/tmp/codex-home",
+      },
+      { ...fakeProc, pathExists: () => true },
+    ),
     "codex-thread-1",
   );
   assert.equal(
@@ -276,8 +305,11 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
       await cliWithEnv({ AGENT_WEB_SESSION_ID: "custom-agent-1" }, "status"),
       /session: custom-agent-1/,
     );
+    const fakeCodexHome = join(temp, "codex-home");
+    await mkdir(join(fakeCodexHome, "app-server-control"), { recursive: true });
+    await writeFile(join(fakeCodexHome, "app-server-control", "app-server-control.sock"), "");
     assert.match(
-      await cliWithEnv({ CODEX_THREAD_ID: "codex-1" }, "status"),
+      await cliWithEnv({ CODEX_THREAD_ID: "codex-1", CODEX_HOME: fakeCodexHome }, "status"),
       /session: codex-1/,
     );
     assert.match(
@@ -429,6 +461,150 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
 
     await a("close-session");
   });
+});
+
+test("Codex liveness probe tracks active/idle status, updatedAt, unload, delete, and server exit", { timeout: 30000 }, async () => {
+  const threads = new Map();
+  let mockServer = null;
+  let mockWss = null;
+
+  async function waitUntilGone(b, sessionId) {
+    for (let i = 0; i < 40; i++) {
+      if (!(await b("daemon-status")).includes(sessionId)) return true;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return false;
+  }
+
+  await withBrowser(
+    fixture,
+    async ({ b, cliWithEnv, url, temp }) => {
+      const codexHome = join(temp, "codex-live");
+      const controlDir = join(codexHome, "app-server-control");
+      const controlSock = join(controlDir, "app-server-control.sock");
+      await mkdir(controlDir, { recursive: true });
+
+      mockServer = createServer();
+      mockWss = new WebSocketServer({ server: mockServer });
+      mockWss.on("connection", (ws) => {
+        ws.on("message", (buf) => {
+          const msg = JSON.parse(buf.toString("utf8"));
+          if (msg.method === "initialize") {
+            ws.send(JSON.stringify({ id: msg.id, result: { userAgent: "codex-test/1.0" } }));
+            // Also send an unsolicited notification like real Codex app-server does.
+            ws.send(JSON.stringify({ method: "account/updated", params: {} }));
+            return;
+          }
+          if (msg.method === "thread/read") {
+            const thread = threads.get(msg.params.threadId);
+            if (!thread) {
+              ws.send(
+                JSON.stringify({
+                  id: msg.id,
+                  error: { code: -32600, message: `thread not loaded: ${msg.params.threadId}` },
+                }),
+              );
+              return;
+            }
+            ws.send(JSON.stringify({ id: msg.id, result: { thread } }));
+          }
+        });
+      });
+      mockServer.listen(controlSock);
+      await once(mockServer, "listening");
+
+      const codexEnv = (id) => ({
+        CODEX_THREAD_ID: id,
+        CODEX_HOME: codexHome,
+      });
+
+      try {
+        await b("nav", url);
+        await b("wait", "#email", "--state", "visible");
+
+        // 1. status=active keeps session alive well past the 1100ms idle timeout.
+        threads.set("codex-active", {
+          id: "codex-active",
+          status: { type: "active", activeFlags: [] },
+          updatedAt: Math.floor(Date.now() / 1000),
+        });
+        await cliWithEnv(codexEnv("codex-active"), "nav", url);
+        await cliWithEnv(codexEnv("codex-active"), "wait", "#email", "--state", "visible");
+        for (let i = 0; i < 6; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          await b("status");
+        }
+        assert.match(await b("daemon-status"), /\bcodex-active\b/);
+
+        // 2. Switching to idle + bumping updatedAt (Unix seconds) extends deadline, then expires.
+        threads.set("codex-active", {
+          id: "codex-active",
+          status: { type: "idle" },
+          updatedAt: Math.floor(Date.now() / 1000),
+        });
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        await b("status");
+        threads.set("codex-active", {
+          id: "codex-active",
+          status: { type: "idle" },
+          updatedAt: Math.ceil(Date.now() / 1000),
+        });
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        await b("status");
+        assert.match(await b("daemon-status"), /\bcodex-active\b/, "updatedAt should have extended deadline");
+        assert.ok(await waitUntilGone(b, "codex-active"), "idle Codex session should expire once updatedAt ages out");
+
+        // 3. status=notLoaded (unloaded/archived) closes the session and its tab immediately.
+        threads.set("codex-unloaded", {
+          id: "codex-unloaded",
+          status: { type: "active", activeFlags: [] },
+          updatedAt: Math.floor(Date.now() / 1000),
+        });
+        await cliWithEnv(codexEnv("codex-unloaded"), "nav", url);
+        await cliWithEnv(codexEnv("codex-unloaded"), "wait", "#email", "--state", "visible");
+        const unloadedTab = (await cliWithEnv(codexEnv("codex-unloaded"), "list-tabs")).split(/\s+/)[2];
+        threads.set("codex-unloaded", {
+          id: "codex-unloaded",
+          status: { type: "notLoaded" },
+          updatedAt: Math.floor(Date.now() / 1000),
+        });
+        assert.ok(await waitUntilGone(b, "codex-unloaded"), "notLoaded Codex thread should close promptly");
+        const targetsAfterUnload = JSON.parse(await b("cdp", "browser", "Target.getTargets"));
+        assert.ok(
+          !targetsAfterUnload.targetInfos.some((t) => t.targetId === unloadedTab),
+          "unloaded Codex thread tab should be closed in Chrome",
+        );
+
+        // 4. Error (-32600 thread not loaded) closes the session immediately.
+        threads.set("codex-deleted", {
+          id: "codex-deleted",
+          status: { type: "active", activeFlags: [] },
+          updatedAt: Math.floor(Date.now() / 1000),
+        });
+        await cliWithEnv(codexEnv("codex-deleted"), "nav", url);
+        await cliWithEnv(codexEnv("codex-deleted"), "wait", "#email", "--state", "visible");
+        threads.delete("codex-deleted");
+        assert.ok(await waitUntilGone(b, "codex-deleted"), "deleted Codex thread should close promptly");
+
+        // 5. Server exit / missing control socket closes the session immediately.
+        threads.set("codex-lost-server", {
+          id: "codex-lost-server",
+          status: { type: "active", activeFlags: [] },
+          updatedAt: Math.floor(Date.now() / 1000),
+        });
+        await cliWithEnv(codexEnv("codex-lost-server"), "nav", url);
+        await cliWithEnv(codexEnv("codex-lost-server"), "wait", "#email", "--state", "visible");
+        mockWss.close();
+        await new Promise((resolve) => mockServer.close(resolve));
+        await rm(controlSock, { force: true });
+        assert.ok(await waitUntilGone(b, "codex-lost-server"), "unreachable Codex server should close session");
+      } finally {
+        mockWss?.close();
+        if (mockServer?.listening) await new Promise((resolve) => mockServer.close(resolve));
+      }
+    },
+    { extraEnv: { AGENT_WEB_IDLE_TIMEOUT_MS: "1100", AGENT_WEB_LIVENESS_POLL_MS: "60" } },
+  );
 });
 
 test("Antigravity liveness probe tracks runState, updateTime, archive, delete, and server exit", { timeout: 30000 }, async () => {

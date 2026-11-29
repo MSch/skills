@@ -28,7 +28,10 @@ Commands resolve a browser session ID automatically from the first non-empty
 source in this order:
 
 1. `AGENT_WEB_SESSION_ID` (explicit override)
-2. `CODEX_THREAD_ID` (Codex)
+2. `CODEX_THREAD_ID` (Codex; requires `$CODEX_HOME/app-server-control/app-server-control.sock`,
+   polled every 30s via `thread/read` to track `active`/`idle` status and
+   `updatedAt`, and close tabs immediately when a thread is unloaded, archived,
+   deleted, or the app-server exits)
 3. `CLAUDE_CODE_SESSION_ID` (Claude Code)
 4. `ANTIGRAVITY_CONVERSATION_ID` (Antigravity; requires `ANTIGRAVITY_LS_ADDRESS`
    and `ANTIGRAVITY_CSRF_TOKEN`, polled every 30s via `GetConversation` to keep
