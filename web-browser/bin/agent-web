@@ -25,6 +25,7 @@ function usage() {
   console.log("  snapshot [--role <role>] [--name <text>] [--text <text>] [--limit <n>]");
   console.log("           [--interactive|--headings|--links|--forms] [--context <n>]");
   console.log("           [--within <ref|selector>]");
+  console.log("  read                       Extract page content as Markdown or plain text");
   console.log("  click <ref|selector>");
   console.log("  hover <ref|selector>");
   console.log("  fill <ref|selector> <value>");
@@ -293,6 +294,17 @@ async function main() {
     if (presets.length === 1) params.preset = presets[0].slice(2);
 
     const result = await callDaemon("snapshot", params, { timeout: 30000 });
+    printValue(result.text);
+    return;
+  }
+
+  if (command === "read") {
+    const { positionals, tab } = parseCommandArgs(args, { leadingTab });
+    selectedTab = tab;
+    if (positionals.length > 0) {
+      throw new Error(`Unknown read argument: ${positionals[0]}`);
+    }
+    const result = await callDaemon("read", {}, { timeout: 30000 });
     printValue(result.text);
     return;
   }

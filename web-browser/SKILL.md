@@ -1,6 +1,6 @@
 ---
 name: web-browser
-description: "Allows interacting with web pages by navigating, taking accessibility snapshots, clicking, hovering, filling, typing, scrolling, uploading files, handling JS dialogs, evaluating JavaScript, sending raw CDP commands, streaming events over a per-session virtual CDP Unix socket, taking screenshots, picking elements, and dismissing cookie dialogs. When the agent needs to browse the web, it can use this skill to do so."
+description: "Allows interacting with web pages by navigating, reading article text, taking accessibility snapshots, clicking, hovering, filling, typing, scrolling, uploading files, handling JS dialogs, evaluating JavaScript, sending raw CDP commands, streaming events over a per-session virtual CDP Unix socket, taking screenshots, picking elements, and dismissing cookie dialogs. When the agent needs to browse the web, it can use this skill to do so."
 license: Stolen from Mario
 ---
 
@@ -44,6 +44,17 @@ starts with `--`.
 `--new-tab` (alias `--new`) creates and selects a new tab. URLs without a scheme
 default to `https://`. Navigation does not wait for page readiness; use `wait`
 then `snapshot`.
+
+## Read Page Content
+
+```bash
+./bin/agent-web read
+./bin/agent-web read --tab <targetId>
+```
+
+Use `read` when you need the page's main text. It extracts the article from
+the current page and prints Markdown. If no article is found, it prints the
+rendered body text. Use `snapshot` for controls and element refs.
 
 ## Snapshot And Actions
 
@@ -308,7 +319,7 @@ session and become its active tab.
 session.
 
 Pass `--tab <targetId>` (either before the command or among its options) to page
-commands (navigation, snapshots, actions, scroll, upload, dialog, waits, eval,
+commands (navigation, reading, snapshots, actions, scroll, upload, dialog, waits, eval,
 screenshots, picking, cookie dismissal, close, or active-tab CDP) to target an
 owned tab without changing the default active tab. Refs belong to that tab's
 snapshot; use the same `--tab` for subsequent ref actions. Not supported with

@@ -33,6 +33,7 @@ import {
 const TAB_METHODS = new Set([
   "nav",
   "snapshot",
+  "read",
   "click",
   "hover",
   "fill",
@@ -573,6 +574,18 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
         });
       });
       return { text };
+    }
+
+    if (request.method === "read") {
+      const { extractReadableText } = await import("./readability.js");
+      const page = await withSession(cdp, targetId, tabState, (sessionId) =>
+        cdp.evaluate(sessionId, `({
+          html: document.documentElement.outerHTML,
+          baseURI: document.baseURI,
+          bodyText: document.body?.innerText ?? "",
+        })`),
+      );
+      return { text: extractReadableText(page) };
     }
 
     if (request.method === "get") {

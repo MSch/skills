@@ -8,6 +8,10 @@
     "agent-web": "./bin/agent-web"
   },
   "dependencies": {
+    "@mozilla/readability": "0.6.0",
+    "linkedom": "^0.18.15",
+    "sanitize-html": "^2.18.2",
+    "turndown": "^7.2.5",
     "ws": "^8.23.1"
   }
 }
