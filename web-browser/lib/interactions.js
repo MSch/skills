@@ -77,14 +77,24 @@ export async function prepareElement(cdp, sessionId, resolve, { editable = false
         if (style.visibility === "hidden" || style.visibility === "collapse" || !box.width || !box.height) {
           return { error: "element is not visible" };
         }
-        if (box.right <= 0 || box.left >= innerWidth || box.bottom <= 0 || box.top >= innerHeight) {
-          return { error: "element is outside viewport" };
+        // A wrapped link's bounding-box center can sit in the gap between lines.
+        // Hit-test each rendered rectangle so a clickable line can supply the point.
+        const root = this.getRootNode();
+        let inViewport = false;
+        for (const rect of this.getClientRects()) {
+          const left = Math.max(0, rect.left);
+          const right = Math.min(innerWidth, rect.right);
+          const top = Math.max(0, rect.top);
+          const bottom = Math.min(innerHeight, rect.bottom);
+          if (right <= left || bottom <= top) continue;
+
+          inViewport = true;
+          const x = (left + right) / 2;
+          const y = (top + bottom) / 2;
+          const hit = root.elementFromPoint(x, y);
+          if (hit && (hit === this || this.contains(hit))) return { x, y };
         }
-        const x = (Math.max(0, box.left) + Math.min(innerWidth, box.right)) / 2;
-        const y = (Math.max(0, box.top) + Math.min(innerHeight, box.bottom)) / 2;
-        const hit = this.getRootNode().elementFromPoint(x, y);
-        if (!hit || !(hit === this || this.contains(hit))) return { error: "element is obscured" };
-        return { x, y };
+        return { error: inViewport ? "element is obscured" : "element is outside viewport" };
       }, editable);
       if (result.error) {
         await releaseObject(cdp, sessionId, objectId);

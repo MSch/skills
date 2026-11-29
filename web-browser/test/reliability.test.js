@@ -45,6 +45,25 @@ test("adversarial browser scenarios", { timeout: 120000 }, async t => {
       await a("click", "#button");
       assert.equal(await a("eval", "window.clicks || 0"), "1");
     });
+    await scenario("a wrapped inline link can be clicked using its snapshot ref", async () => {
+      assert.equal(await a("eval", `(() => {
+        const wrapper = document.createElement("div");
+        wrapper.style.cssText = "width: 110px; font: 16px/64px monospace";
+        const link = document.createElement("a");
+        link.href = "/next";
+        link.textContent = "Wrapped headline";
+        wrapper.append(link);
+        document.body.append(wrapper);
+        const box = link.getBoundingClientRect();
+        const hit = document.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2);
+        return link.getClientRects().length === 2 && !link.contains(hit);
+      })()`), "true");
+      const snapshot = await a("snapshot", "--role", "link", "--name", "Wrapped headline");
+      const ref = snapshot.match(/(@e\d+) link "Wrapped headline"/)?.[1];
+      assert.ok(ref, snapshot);
+      await a("click", ref);
+      await a("wait-url", url + "next");
+    });
     await scenario("replaced disabled elements are re-resolved", async () => {
       await a("eval", `(() => {
         const old=document.querySelector('#button'); old.disabled=true;
