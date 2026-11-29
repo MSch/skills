@@ -513,24 +513,27 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
             `URL ${params.pattern}`,
           );
         } else {
-          if (!["visible", "hidden"].includes(params.state)) {
-            throw new Error("State must be visible or hidden");
+          if (!["visible", "hidden", "attached"].includes(params.state)) {
+            throw new Error("State must be visible, hidden, or attached");
           }
           const resolve = makeResolve(sessionId);
+          const checkElement = params.state === "attached"
+            ? function () { return this.isConnected; }
+            : elementVisible;
           await poll(
             async () => {
               let objectId;
-              let visible;
+              let matches;
               try {
                 objectId = await resolve();
-                visible = await elementCall(cdp, sessionId, objectId, elementVisible);
+                matches = await elementCall(cdp, sessionId, objectId, checkElement);
               } catch (error) {
                 if (!isMissingElement(error)) throw error;
-                visible = false;
+                matches = false;
               } finally {
                 await releaseObject(cdp, sessionId, objectId);
               }
-              return params.state === "visible" ? visible : !visible;
+              return params.state === "hidden" ? !matches : matches;
             },
             timeout,
             `${params.locator} to be ${params.state}`,

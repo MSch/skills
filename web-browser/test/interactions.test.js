@@ -77,6 +77,10 @@ test("browser interactions and thread/tab isolation", { timeout: 90000 }, async 
     await a("eval", "setTimeout(() => document.querySelector('#later').remove(),350)");
     await a("wait", "#later", "--state", "hidden");
     await assert.rejects(a("wait", "#missing", "--state", "visible", "--timeout", "100"), /Timed out/);
+    await assert.rejects(a("wait", "#later", "--state", "attached", "--timeout", "0"), /Timed out/);
+    await a("eval", "setTimeout(() => { const e=document.createElement('p'); e.id='later'; e.hidden=true; document.body.append(e); },350)");
+    await a("wait", "#later", "--state", "attached");
+    await assert.rejects(a("wait", "#later", "--state", "visible", "--timeout", "0"), /Timed out/);
     await assert.rejects(a("wait", "[", "--state", "hidden"), /valid selector/);
     await a("eval", "setTimeout(() => location.hash='ready?x=1',350)");
     await a("wait-url", `${url}*ready?x=1`);

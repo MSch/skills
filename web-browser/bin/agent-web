@@ -37,7 +37,7 @@ function usage() {
   console.log("  upload <ref|selector> <file...>");
   console.log("  dialog [next] accept [prompt-text]");
   console.log("  dialog [next] dismiss");
-  console.log("  wait <ref|selector> --state visible|hidden [--timeout <ms>]");
+  console.log("  wait <ref|selector> --state visible|hidden|attached [--timeout <ms>]");
   console.log("  wait-url <pattern> [--timeout <ms>]");
   console.log("  get <property> <ref|selector>");
   console.log("  find role <role> <click|ref> [--name <name>]");
@@ -437,8 +437,8 @@ async function main() {
         : 10000;
     if (timeout > 300000) throw new Error("--timeout must be at most 300000ms");
     const state = flags["--state"];
-    if (command === "wait" && !["visible", "hidden"].includes(state)) {
-      throw new Error("--state must be visible or hidden");
+    if (command === "wait" && !["visible", "hidden", "attached"].includes(state)) {
+      throw new Error("--state must be visible, hidden, or attached");
     }
     await callDaemon(
       command === "wait" ? "wait" : "waitUrl",

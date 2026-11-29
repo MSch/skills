@@ -154,6 +154,7 @@ It reuses cached snapshot refs; refresh `snapshot` after page changes.
 ./bin/agent-web dialog accept        # handle a currently open JS dialog
 ./bin/agent-web wait "#results" --state visible --timeout 10000
 ./bin/agent-web wait ".spinner" --state hidden
+./bin/agent-web wait "#data" --state attached
 ./bin/agent-web wait-url 'https://example.com/results*'
 ```
 
@@ -173,7 +174,8 @@ the dialog message and type. To accept or supply prompt text, run
 
 Waits default to 10s; `--timeout <ms>` accepts 0–300000 (0 checks once).
 Visible means a nonempty layout box without hidden/collapsed visibility; hidden
-also accepts a missing/detached element. Prefer CSS selectors for elements that
+also accepts a missing/detached element. Attached means the element is connected
+to the DOM, regardless of visibility. Prefer CSS selectors for elements that
 will appear/disappear; unknown/stale refs fail. `wait-url` matches the full URL
 with `*` wildcards; other characters are literal. Timeouts fail explicitly.
 
