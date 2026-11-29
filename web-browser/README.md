@@ -28,11 +28,11 @@ Commands resolve a browser session ID automatically from the first non-empty
 source in this order:
 
 1. `AGENT_WEB_SESSION_ID` (explicit override, used as-is)
-2. `CODEX_THREAD_ID` (Codex, scoped as `codex:<threadId>`; requires
-   `$CODEX_HOME/app-server-control/app-server-control.sock`, polled every 30s
-   via `thread/read` to track `active`/`idle` status and `updatedAt`, and close
-   tabs immediately when a thread is unloaded, archived, deleted, or the
-   app-server exits)
+2. `CODEX_THREAD_ID` (Codex, scoped as `codex:<threadId>`). The browser daemon
+   checks `$CODEX_HOME/app-server-control/app-server-control.sock` from its own
+   filesystem view and polls `thread/read` every 30s to track `active`/`idle`
+   status and `updatedAt`. It closes tabs when a thread is unloaded, archived,
+   deleted, or the app-server exits. `CODEX_HOME` defaults to `~/.codex`.
 3. `CLAUDE_CODE_SESSION_ID` (Claude Code, scoped as `claude:<sessionId>`)
 4. `ANTIGRAVITY_CONVERSATION_ID` (Antigravity, scoped as
    `antigravity:<conversationId>`; requires `ANTIGRAVITY_LS_ADDRESS` and

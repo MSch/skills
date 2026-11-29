@@ -123,26 +123,15 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
     },
   );
 
-  // Strict Codex assertion: app-server control socket must exist.
-  assert.throws(
-    () =>
-      resolveSessionContext(
-        { CODEX_THREAD_ID: "codex-thread-1", CODEX_HOME: "/tmp/codex-home" },
-        { ...fakeProc, pathExists: () => false },
-      ),
-    /Codex app-server control socket not found/,
-  );
+  // A relative Codex home is anchored to the caller's cwd for the daemon.
   assert.deepEqual(
-    resolveSessionContext(
-      { CODEX_THREAD_ID: "codex-thread-1", CODEX_HOME: "/tmp/codex-home" },
-      { ...fakeProc, pathExists: () => true },
-    ),
+    resolveSessionContext({ CODEX_THREAD_ID: "codex-thread-1", CODEX_HOME: "codex-home" }),
     {
       sessionId: "codex:codex-thread-1",
       owner: {
         type: "codex",
         threadId: "codex-thread-1",
-        controlSocketPath: "/tmp/codex-home/app-server-control/app-server-control.sock",
+        controlSocketPath: join(process.cwd(), "codex-home", "app-server-control", "app-server-control.sock"),
       },
     },
   );
@@ -223,14 +212,11 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
     "claude:claude-sess-1",
   );
   assert.equal(
-    resolveSessionId(
-      {
-        CLAUDE_CODE_SESSION_ID: "claude-sess-1",
-        CODEX_THREAD_ID: "codex-thread-1",
-        CODEX_HOME: "/tmp/codex-home",
-      },
-      { ...fakeProc, pathExists: () => true },
-    ),
+    resolveSessionId({
+      CLAUDE_CODE_SESSION_ID: "claude-sess-1",
+      CODEX_THREAD_ID: "codex-thread-1",
+      CODEX_HOME: "/tmp/codex-home",
+    }),
     "codex:codex-thread-1",
   );
   assert.equal(
@@ -306,12 +292,13 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
       /session: custom-agent-1/,
     );
     const fakeCodexHome = join(temp, "codex-home");
+    const codexEnv = { CODEX_THREAD_ID: "codex-1", CODEX_HOME: fakeCodexHome };
+    await assert.rejects(cliWithEnv(codexEnv, "status"), /Codex app-server control socket not found/);
+    await assert.rejects(cliWithEnv(codexEnv, "nav", url), /Codex app-server control socket not found/);
+    assert.doesNotMatch(await a("daemon-status"), /codex:codex-1/);
     await mkdir(join(fakeCodexHome, "app-server-control"), { recursive: true });
     await writeFile(join(fakeCodexHome, "app-server-control", "app-server-control.sock"), "");
-    assert.match(
-      await cliWithEnv({ CODEX_THREAD_ID: "codex-1", CODEX_HOME: fakeCodexHome }, "status"),
-      /session: codex:codex-1/,
-    );
+    assert.match(await cliWithEnv(codexEnv, "status"), /session: codex:codex-1/);
     assert.match(
       await cliWithEnv({ CLAUDE_CODE_SESSION_ID: "claude-1" }, "status"),
       /session: claude:claude-1/,
@@ -338,6 +325,10 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
     assert.equal(await cliWithEnv(stoppedEnv, "close-session"), "○ No tabs to close");
     assert.match(await cliWithEnv(stoppedEnv, "status"), /daemon: stopped[\s\S]*session: stopped-session[\s\S]*tabs: 0/);
     assert.match(await cliWithEnv(stoppedEnv, "daemon-status"), /daemon: stopped[\s\S]*chrome: down[\s\S]*session: stopped-session/);
+    assert.match(
+      await cliWithEnv({ ...codexEnv, CODEX_HOME: join(temp, "missing-codex-home"), AGENT_WEB_SOCKET: stoppedSocket }, "status"),
+      /daemon: stopped[\s\S]*session: codex:codex-1/,
+    );
     await writeFile(daemonPidPath(stoppedSocket), "99999999\n");
     assert.equal(await cliWithEnv(stoppedEnv, "close-session"), "○ No tabs to close");
     assert.match(await cliWithEnv(stoppedEnv, "status"), /daemon: stopped/);

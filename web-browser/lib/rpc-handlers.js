@@ -232,6 +232,15 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
     const clientSessionId = rawSessionId.trim();
     const params = request.params || {};
 
+    if (request.owner?.type === "codex") {
+      const { controlSocketPath } = request.owner;
+      if (!existsSync(controlSocketPath)) {
+        throw new Error(
+          `Codex app-server control socket not found at ${controlSocketPath}; ensure Codex app-server daemon is running`,
+        );
+      }
+    }
+
     if (params.tab !== undefined) {
       if (
         !TAB_METHODS.has(request.method) ||

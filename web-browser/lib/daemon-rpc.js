@@ -1,7 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import net from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { readProcStat } from "./pidfd-watch.js";
 
 const TMUX_SCOPE_RE = /\/tmux-spawn-([0-9a-f-]+)\.scope$/i;
@@ -61,12 +61,11 @@ const DEFAULT_PROC = {
   },
   readCgroup: readUnifiedCgroup,
   readStat: readProcStat,
-  pathExists: existsSync,
 };
 
 export function codexControlSocketPath(env = process.env) {
   const codexHome = env.CODEX_HOME?.trim() || join(env.HOME || homedir(), ".codex");
-  return join(codexHome, "app-server-control", "app-server-control.sock");
+  return resolve(codexHome, "app-server-control", "app-server-control.sock");
 }
 
 export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
@@ -75,19 +74,12 @@ export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
 
   const codexThreadId = env.CODEX_THREAD_ID?.trim();
   if (codexThreadId) {
-    const controlSocketPath = codexControlSocketPath(env);
-    const pathExists = proc.pathExists ?? existsSync;
-    if (!pathExists(controlSocketPath)) {
-      throw new Error(
-        `Codex app-server control socket not found at ${controlSocketPath}; ensure Codex app-server daemon is running`,
-      );
-    }
     return {
       sessionId: `codex:${codexThreadId}`,
       owner: {
         type: "codex",
         threadId: codexThreadId,
-        controlSocketPath,
+        controlSocketPath: codexControlSocketPath(env),
       },
     };
   }
