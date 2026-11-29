@@ -31,8 +31,11 @@ source in this order:
 2. `CODEX_THREAD_ID` (Codex, scoped as `codex:<threadId>`). The client sends the
    thread ID. The browser daemon uses its own `CODEX_HOME` (default `~/.codex`)
    to locate `app-server-control/app-server-control.sock` and polls `thread/read`
-   every 30s to track `active`/`idle` status and `updatedAt`. It closes tabs when
-   a thread is unloaded, archived, deleted, or the app-server exits.
+   every 30s. If that server cannot find the thread or is unavailable, the daemon
+   checks Codex Desktop's app-tools sockets in `/tmp/codex-app-tools-<uid>` for
+   hosted Dot threads. `AGENT_WEB_CODEX_APP_TOOLS_DIR` can override that directory
+   in the daemon's environment. Both lookups use a fresh connection for each poll.
+   The daemon uses `active`/`idle` status and `updatedAt` to manage tab lifetime.
 3. `CLAUDE_CODE_SESSION_ID` (Claude Code, scoped as `claude:<sessionId>`)
 4. `ANTIGRAVITY_CONVERSATION_ID` (Antigravity, scoped as
    `antigravity:<conversationId>`; requires `ANTIGRAVITY_LS_ADDRESS` and

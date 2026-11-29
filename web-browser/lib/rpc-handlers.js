@@ -22,7 +22,7 @@ import {
   IFRAME_DISMISS_SCRIPT,
   PICK_SCRIPT,
 } from "./page-scripts.js";
-import { assertCodexControlSocket } from "./session-liveness.js";
+import { assertCodexOwnerEndpoint } from "./session-liveness.js";
 import {
   buildSnapshot,
   ensureRefsCurrent,
@@ -233,7 +233,7 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
     const clientSessionId = rawSessionId.trim();
     const params = request.params || {};
 
-    if (request.owner?.type === "codex") assertCodexControlSocket();
+    if (request.owner?.type === "codex") assertCodexOwnerEndpoint();
 
     if (params.tab !== undefined) {
       if (

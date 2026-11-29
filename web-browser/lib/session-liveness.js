@@ -15,6 +15,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import WebSocket from "ws";
+import { CODEX_APP_TOOLS_DIR, codexDesktopSocketPaths, queryCodexDesktopThread } from "./codex-desktop.js";
 
 const PROBE_TIMEOUT_MS = 5000;
 const CODEX_CONTROL_SOCKET_PATH = resolve(
@@ -102,10 +103,10 @@ function validateCodexOwner(owner) {
   }
 }
 
-export function assertCodexControlSocket() {
-  if (!existsSync(CODEX_CONTROL_SOCKET_PATH)) {
+export function assertCodexOwnerEndpoint() {
+  if (!existsSync(CODEX_CONTROL_SOCKET_PATH) && codexDesktopSocketPaths().length === 0) {
     throw new Error(
-      `Codex app-server control socket not found at ${CODEX_CONTROL_SOCKET_PATH}; ensure Codex app-server daemon is running`,
+      `Codex app-server control socket not found at ${CODEX_CONTROL_SOCKET_PATH} and no Codex Desktop sockets found in ${CODEX_APP_TOOLS_DIR}`,
     );
   }
 }
@@ -184,33 +185,40 @@ function queryCodexThread(socketPath, threadId) {
   });
 }
 
-async function probeCodexOwner(owner) {
+async function readLocalCodexThread(threadId) {
   let msg;
   try {
-    msg = await queryCodexThread(CODEX_CONTROL_SOCKET_PATH, owner.threadId);
+    msg = await queryCodexThread(CODEX_CONTROL_SOCKET_PATH, threadId);
   } catch (err) {
     const code = err?.cause?.code || err?.code;
     if (code && UNREACHABLE_CODES.has(code)) {
-      return { alive: false, reason: `Codex app-server unreachable (${code})` };
+      return { reason: `Codex app-server unreachable (${code})` };
     }
     throw err;
   }
 
   if (msg.error) {
     if (msg.error.code === -32600) {
-      return { alive: false, reason: msg.error.message || "Codex thread not found" };
+      return { reason: msg.error.message || "Codex thread not found" };
     }
     throw new Error(`Codex thread/read failed: ${msg.error.message || msg.error.code}`);
   }
 
   const thread = msg.result?.thread;
-  const statusType = thread?.status?.type;
+  if (thread?.id !== threadId || typeof thread.status?.type !== "string") {
+    throw new Error(`Codex thread/read returned invalid status for ${threadId}`);
+  }
+  return { thread };
+}
+
+function codexThreadLiveness(thread) {
+  const statusType = thread.status.type;
   if (statusType === "notLoaded") {
     return { alive: false, reason: "Codex thread not loaded" };
   }
 
   const running = statusType === "active";
-  const updatedAtSec = thread?.updatedAt;
+  const updatedAtSec = thread.updatedAt;
   const lastActivityAt =
     typeof updatedAtSec === "number" && Number.isFinite(updatedAtSec)
       ? updatedAtSec * 1000
@@ -221,6 +229,23 @@ async function probeCodexOwner(owner) {
     running,
     ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
   };
+}
+
+async function probeCodexOwner({ threadId }) {
+  const local = await readLocalCodexThread(threadId);
+  if (local.thread) return codexThreadLiveness(local.thread);
+
+  let desktopError;
+  for (const socketPath of codexDesktopSocketPaths()) {
+    try {
+      const thread = await queryCodexDesktopThread(socketPath, threadId, PROBE_TIMEOUT_MS);
+      if (thread) return codexThreadLiveness(thread);
+    } catch (err) {
+      if (!UNREACHABLE_CODES.has(err.code)) desktopError ??= err;
+    }
+  }
+  if (desktopError) throw desktopError;
+  return { alive: false, reason: local.reason };
 }
 
 const PROBE_PROVIDERS = new Map([

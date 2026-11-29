@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { WebSocketServer } from "ws";
@@ -593,6 +594,67 @@ test("Codex liveness probe tracks active/idle status, updatedAt, unload, delete,
       }
     },
     { extraEnv: { AGENT_WEB_IDLE_TIMEOUT_MS: "1100", AGENT_WEB_LIVENESS_POLL_MS: "60" } },
+  );
+});
+
+test("Codex Desktop keeps a Dot session alive with no local app server", { timeout: 15000 }, async () => {
+  await withBrowser(
+    fixture,
+    async ({ b, cliWithEnv, url, codexAppToolsDir }) => {
+      await mkdir(codexAppToolsDir, { mode: 0o700 });
+      const oldSocket = join(codexAppToolsDir, "old.sock");
+      const oldDesktop = createNetServer().listen(oldSocket);
+      await once(oldDesktop, "listening");
+      await rename(oldSocket, join(codexAppToolsDir, "00-stale.sock"));
+      await new Promise((resolve) => oldDesktop.close(resolve));
+
+      const threadId = "dot-thread";
+      let status = "active";
+      const desktop = createNetServer((socket) => {
+        let buffer = Buffer.alloc(0);
+        socket.on("data", (chunk) => {
+          buffer = Buffer.concat([buffer, chunk]);
+          if (buffer.length < 4 || buffer.length < buffer.readUInt32LE(0) + 4) return;
+          const request = JSON.parse(buffer.toString("utf8", 4));
+          assert.equal(request.method, "tools/call");
+          assert.equal(request.params.tool, "read_thread");
+          assert.equal(request.params.hostId, "durable");
+          assert.deepEqual(request.params.arguments, {
+            threadId, hostId: "durable", includeTurns: false, includeOutputs: false,
+          });
+          const thread = { id: threadId, status: { type: status }, updatedAt: 1 };
+          const reply = Buffer.from(JSON.stringify({
+            id: request.id,
+            jsonrpc: "2.0",
+            result: { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ thread }) }] },
+          }));
+          const header = Buffer.alloc(4);
+          header.writeUInt32LE(reply.length);
+          socket.end(Buffer.concat([header, reply]));
+        });
+      }).listen(join(codexAppToolsDir, "01-live.sock"));
+      await once(desktop, "listening");
+      try {
+        await b("nav", url);
+        await cliWithEnv({ CODEX_THREAD_ID: threadId }, "nav", url);
+        for (let i = 0; i < 6; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          await b("status");
+        }
+        assert.match(await b("daemon-status"), /codex:dot-thread\b/);
+
+        status = "idle";
+        let daemonStatus = await b("daemon-status");
+        for (let i = 0; i < 25 && daemonStatus.includes("codex:dot-thread"); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          daemonStatus = await b("daemon-status");
+        }
+        assert.doesNotMatch(daemonStatus, /codex:dot-thread\b/);
+      } finally {
+        await new Promise((resolve) => desktop.close(resolve));
+      }
+    },
+    { extraEnv: { AGENT_WEB_IDLE_TIMEOUT_MS: "900", AGENT_WEB_LIVENESS_POLL_MS: "60" } },
   );
 });
 
