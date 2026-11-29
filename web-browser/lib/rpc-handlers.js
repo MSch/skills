@@ -22,6 +22,7 @@ import {
   IFRAME_DISMISS_SCRIPT,
   PICK_SCRIPT,
 } from "./page-scripts.js";
+import { assertCodexControlSocket } from "./session-liveness.js";
 import {
   buildSnapshot,
   ensureRefsCurrent,
@@ -232,14 +233,7 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
     const clientSessionId = rawSessionId.trim();
     const params = request.params || {};
 
-    if (request.owner?.type === "codex") {
-      const { controlSocketPath } = request.owner;
-      if (!existsSync(controlSocketPath)) {
-        throw new Error(
-          `Codex app-server control socket not found at ${controlSocketPath}; ensure Codex app-server daemon is running`,
-        );
-      }
-    }
+    if (request.owner?.type === "codex") assertCodexControlSocket();
 
     if (params.tab !== undefined) {
       if (

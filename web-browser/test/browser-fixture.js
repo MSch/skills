@@ -33,6 +33,7 @@ async function listen(server) {
 export async function withBrowser(fixture, run, { extraEnv = {} } = {}) {
   ensureNative();
   const temp = await mkdtemp(join(tmpdir(), "agent-web-test-"));
+  const codexHome = join(temp, "codex-home");
   const http = createServer((request, response) => {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     response.end(typeof fixture === "function" ? fixture(request) : fixture);
@@ -58,7 +59,7 @@ export async function withBrowser(fixture, run, { extraEnv = {} } = {}) {
 
   const daemon = spawn(process.execPath, ["daemon/browserd.js"], {
     cwd: root,
-    env,
+    env: { ...env, CODEX_HOME: codexHome },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let daemonLog = "";
@@ -108,6 +109,7 @@ export async function withBrowser(fixture, run, { extraEnv = {} } = {}) {
       cliWithEnv,
       url,
       temp,
+      codexHome,
       socketPath: env.AGENT_WEB_SOCKET,
       daemon,
       daemonExit,

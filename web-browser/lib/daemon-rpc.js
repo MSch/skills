@@ -1,7 +1,6 @@
 import { readFileSync } from "node:fs";
 import net from "node:net";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { readProcStat } from "./pidfd-watch.js";
 
 const TMUX_SCOPE_RE = /\/tmux-spawn-([0-9a-f-]+)\.scope$/i;
@@ -63,11 +62,6 @@ const DEFAULT_PROC = {
   readStat: readProcStat,
 };
 
-export function codexControlSocketPath(env = process.env) {
-  const codexHome = env.CODEX_HOME?.trim() || join(env.HOME || homedir(), ".codex");
-  return resolve(codexHome, "app-server-control", "app-server-control.sock");
-}
-
 export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
   const explicitSessionId = env.AGENT_WEB_SESSION_ID?.trim();
   if (explicitSessionId) return { sessionId: explicitSessionId, owner: null };
@@ -79,7 +73,6 @@ export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
       owner: {
         type: "codex",
         threadId: codexThreadId,
-        controlSocketPath: codexControlSocketPath(env),
       },
     };
   }

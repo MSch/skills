@@ -11,9 +11,17 @@
  *   }>
  */
 
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import WebSocket from "ws";
 
 const PROBE_TIMEOUT_MS = 5000;
+const CODEX_CONTROL_SOCKET_PATH = resolve(
+  process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"),
+  "app-server-control",
+  "app-server-control.sock",
+);
 
 const UNREACHABLE_CODES = new Set([
   "ENOENT",
@@ -92,8 +100,13 @@ function validateCodexOwner(owner) {
   if (typeof owner.threadId !== "string" || !owner.threadId.trim()) {
     throw new Error("codex owner requires threadId");
   }
-  if (typeof owner.controlSocketPath !== "string" || !owner.controlSocketPath.trim()) {
-    throw new Error("codex owner requires controlSocketPath");
+}
+
+export function assertCodexControlSocket() {
+  if (!existsSync(CODEX_CONTROL_SOCKET_PATH)) {
+    throw new Error(
+      `Codex app-server control socket not found at ${CODEX_CONTROL_SOCKET_PATH}; ensure Codex app-server daemon is running`,
+    );
   }
 }
 
@@ -174,7 +187,7 @@ function queryCodexThread(socketPath, threadId) {
 async function probeCodexOwner(owner) {
   let msg;
   try {
-    msg = await queryCodexThread(owner.controlSocketPath, owner.threadId);
+    msg = await queryCodexThread(CODEX_CONTROL_SOCKET_PATH, owner.threadId);
   } catch (err) {
     const code = err?.cause?.code || err?.code;
     if (code && UNREACHABLE_CODES.has(code)) {

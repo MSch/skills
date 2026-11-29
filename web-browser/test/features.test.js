@@ -123,7 +123,7 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
     },
   );
 
-  // A relative Codex home is anchored to the caller's cwd for the daemon.
+  // The client sends only the Codex thread identity.
   assert.deepEqual(
     resolveSessionContext({ CODEX_THREAD_ID: "codex-thread-1", CODEX_HOME: "codex-home" }),
     {
@@ -131,7 +131,6 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
       owner: {
         type: "codex",
         threadId: "codex-thread-1",
-        controlSocketPath: join(process.cwd(), "codex-home", "app-server-control", "app-server-control.sock"),
       },
     },
   );
@@ -215,7 +214,6 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
     resolveSessionId({
       CLAUDE_CODE_SESSION_ID: "claude-sess-1",
       CODEX_THREAD_ID: "codex-thread-1",
-      CODEX_HOME: "/tmp/codex-home",
     }),
     "codex:codex-thread-1",
   );
@@ -284,20 +282,20 @@ test("cold-start concurrent nav across two threads preserves both tabs", { timeo
 });
 
 test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab ref preservation", { timeout: 90000 }, async () => {
-  await withBrowser(fixture, async ({ a, cliWithEnv, url, temp }) => {
+  await withBrowser(fixture, async ({ a, cliWithEnv, url, temp, codexHome }) => {
     // Session ID resolution works across env vars and tmux fallback; missing all fails.
     await assert.rejects(cliWithEnv({}, "status"), /AGENT_WEB_SESSION_ID/);
     assert.match(
       await cliWithEnv({ AGENT_WEB_SESSION_ID: "custom-agent-1" }, "status"),
       /session: custom-agent-1/,
     );
-    const fakeCodexHome = join(temp, "codex-home");
-    const codexEnv = { CODEX_THREAD_ID: "codex-1", CODEX_HOME: fakeCodexHome };
+    const codexEnv = { CODEX_THREAD_ID: "codex-1" };
     await assert.rejects(cliWithEnv(codexEnv, "status"), /Codex app-server control socket not found/);
     await assert.rejects(cliWithEnv(codexEnv, "nav", url), /Codex app-server control socket not found/);
     assert.doesNotMatch(await a("daemon-status"), /codex:codex-1/);
-    await mkdir(join(fakeCodexHome, "app-server-control"), { recursive: true });
-    await writeFile(join(fakeCodexHome, "app-server-control", "app-server-control.sock"), "");
+    const controlDir = join(codexHome, "app-server-control");
+    await mkdir(controlDir, { recursive: true });
+    await writeFile(join(controlDir, "app-server-control.sock"), "");
     assert.match(await cliWithEnv(codexEnv, "status"), /session: codex:codex-1/);
     assert.match(
       await cliWithEnv({ CLAUDE_CODE_SESSION_ID: "claude-1" }, "status"),
@@ -326,7 +324,7 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
     assert.match(await cliWithEnv(stoppedEnv, "status"), /daemon: stopped[\s\S]*session: stopped-session[\s\S]*tabs: 0/);
     assert.match(await cliWithEnv(stoppedEnv, "daemon-status"), /daemon: stopped[\s\S]*chrome: down[\s\S]*session: stopped-session/);
     assert.match(
-      await cliWithEnv({ ...codexEnv, CODEX_HOME: join(temp, "missing-codex-home"), AGENT_WEB_SOCKET: stoppedSocket }, "status"),
+      await cliWithEnv({ ...codexEnv, AGENT_WEB_SOCKET: stoppedSocket }, "status"),
       /daemon: stopped[\s\S]*session: codex:codex-1/,
     );
     await writeFile(daemonPidPath(stoppedSocket), "99999999\n");
@@ -469,8 +467,7 @@ test("Codex liveness probe tracks active/idle status, updatedAt, unload, delete,
 
   await withBrowser(
     fixture,
-    async ({ b, cliWithEnv, url, temp }) => {
-      const codexHome = join(temp, "codex-live");
+    async ({ b, cliWithEnv, url, temp, codexHome }) => {
       const controlDir = join(codexHome, "app-server-control");
       const controlSock = join(controlDir, "app-server-control.sock");
       await mkdir(controlDir, { recursive: true });
@@ -504,10 +501,7 @@ test("Codex liveness probe tracks active/idle status, updatedAt, unload, delete,
       mockServer.listen(controlSock);
       await once(mockServer, "listening");
 
-      const codexEnv = (id) => ({
-        CODEX_THREAD_ID: id,
-        CODEX_HOME: codexHome,
-      });
+      const codexEnv = (id) => ({ CODEX_THREAD_ID: id });
 
       try {
         await b("nav", url);
@@ -519,7 +513,11 @@ test("Codex liveness probe tracks active/idle status, updatedAt, unload, delete,
           status: { type: "active", activeFlags: [] },
           updatedAt: Math.floor(Date.now() / 1000),
         });
-        await cliWithEnv(codexEnv("codex-active"), "nav", url);
+        await cliWithEnv(
+          { ...codexEnv("codex-active"), CODEX_HOME: join(temp, "client-codex-home") },
+          "nav",
+          url,
+        );
         await cliWithEnv(codexEnv("codex-active"), "wait", "#email", "--state", "visible");
         for (let i = 0; i < 6; i++) {
           await new Promise((resolve) => setTimeout(resolve, 250));
