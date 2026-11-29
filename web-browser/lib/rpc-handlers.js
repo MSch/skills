@@ -105,7 +105,7 @@ async function listPages(cdp) {
   return targetInfos.filter((target) => target.type === "page");
 }
 
-export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }) {
+export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, log = () => {} }) {
   async function withSession(cdp, targetId, tabState, callback, { interceptDialogs = false } = {}) {
     const { sessionId } = await cdp.send("Target.attachToTarget", {
       targetId,
@@ -251,6 +251,7 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
     if (request.method === "daemonStatus") {
       return {
         ...chromeManager.status(),
+        cdpClients: cdpMux ? cdpMux.activeClientCount() : 0,
         sessionId: clientSessionId,
         clients: sessionStore.listClients(),
       };
@@ -314,6 +315,7 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
     }
 
     if (request.method === "closeSession") {
+      cdpMux?.closeEndpoint(clientSessionId);
       const group = sessionStore.peekGroup(clientSessionId);
       if (!group) return { closed: 0 };
       const cdp = chromeManager.existing();
@@ -321,16 +323,31 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
       return { closed };
     }
 
+    if (request.method === "cdpEndpoint") {
+      if (!cdpMux) throw new Error("Virtual CDP multiplexer is not enabled");
+      if (params.close) {
+        return { closed: cdpMux.closeEndpoint(clientSessionId) };
+      }
+      const cdp = await chromeManager.ensure();
+      cdpMux.bindChrome(cdp);
+      return cdpMux.ensureEndpoint(clientSessionId);
+    }
+
     const owner = sessionStore.getGroup(clientSessionId);
     const cdp = await chromeManager.ensure();
+    cdpMux?.bindChrome(cdp);
 
     if (request.method === "nav") {
+      const hadTargets = owner.targets.size;
       const targetId = params.newTab
         ? await sessionStore.createTab(cdp, owner, "about:blank", chromeManager.consumeStartupTargets())
         : params.tab ||
           (await sessionStore.getActiveTarget(cdp, owner, {
             consumeStartupTargets: chromeManager.consumeStartupTargets,
           }));
+      if (cdpMux && (params.newTab || owner.targets.size > hadTargets)) {
+        void cdpMux.announceTargetId(cdp, owner.id, targetId);
+      }
       const tabState = sessionStore.getTabState(owner, targetId);
       const dialogs = await withSession(
         cdp,
@@ -361,9 +378,19 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
       }
 
       if (params.scope === "browser") {
-        return { result: await cdp.send(params.method, cdpParams, null, params.timeout || 30000) };
+        const result = cdpMux
+          ? await cdpMux.executeScopedCommand({
+              cdp,
+              owner,
+              method: params.method,
+              params: cdpParams,
+              sessionId: null,
+              timeout: params.timeout || 30000,
+            })
+          : await cdp.send(params.method, cdpParams, null, params.timeout || 30000);
+        return { result };
       }
-      if (params.scope === "target" && !owner.targets.has(params.targetId)) {
+      if (params.scope === "target" && !sessionStore.ownsTarget(owner.id, params.targetId)) {
         throw new Error("Target is not owned by this session");
       }
     }
@@ -597,7 +624,16 @@ export function createRpcHandler({ chromeManager, sessionStore, log = () => {} }
     if (request.method === "rawCdp") {
       const cdpParams = params.params || {};
       const result = await withSession(cdp, targetId, tabState, async (sessionId) =>
-        cdp.send(params.method, cdpParams, sessionId, params.timeout || 30000),
+        cdpMux
+          ? cdpMux.executeScopedCommand({
+              cdp,
+              owner,
+              method: params.method,
+              params: cdpParams,
+              sessionId,
+              timeout: params.timeout || 30000,
+            })
+          : cdp.send(params.method, cdpParams, sessionId, params.timeout || 30000),
       );
       return { result };
     }

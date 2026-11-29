@@ -194,12 +194,13 @@ Use shell single quotes. Output is human-formatted (primitives, arrays, and
 objects, with nested structures JSON-encoded); return `JSON.stringify(...)` when
 you need exact machine-parseable JSON.
 
-## Raw CDP
+## Raw CDP And Virtual CDP Multiplexer
 
 ```bash
 ./bin/agent-web cdp <Domain.method> [json-params]
 ./bin/agent-web cdp browser <Domain.method> [json-params]
 ./bin/agent-web cdp target <targetId> <Domain.method> [json-params]
+./bin/agent-web cdp-endpoint [--json|--close]
 ```
 
 Send a raw Chrome DevTools Protocol command. By default, commands run against
@@ -230,9 +231,29 @@ printf '%s\n' '{"expression":"document.body.innerText","returnByValue":true}' \
   | ./bin/agent-web cdp Runtime.evaluate -
 ```
 
-Output is raw JSON from CDP. `cdp target` requires the selected target to belong
-to this session. Raw CDP methods and parameters are otherwise unrestricted;
-browser-scoped calls can access all tabs.
+Output is raw JSON from CDP. `Target.*` methods (`Target.getTargets`,
+`Target.createTarget`, `Target.attachToTarget`, `Target.closeTarget`,
+`Target.activateTarget`, `Target.getTargetInfo`) are automatically scoped to
+this session so clients never see or disturb other sessions' tabs while still
+sharing Chrome's profile and cookies.
+
+Use `cdp-endpoint` to obtain a per-session virtual CDP Unix socket (`0600`)
+multiplexed over the daemon's single Chrome pipe:
+
+```bash
+SOCK="$(./bin/agent-web cdp-endpoint)"
+curl --unix-socket "$SOCK" http://localhost/json/list
+# WebSocket URLs on that Unix socket:
+#   ws+unix://$SOCK:/devtools/browser
+#   ws+unix://$SOCK:/devtools/page/<targetId>
+./bin/agent-web cdp-endpoint --close
+```
+
+The virtual CDP socket exposes standard `/json/version`, `/json/list`,
+`/json/new`, `/json/close/<id>`, `/devtools/browser`, and
+`/devtools/page/<id>` endpoints scoped strictly to this session's targets and
+events. Active WebSocket connections keep the session alive; `close-session`
+(or session idle cleanup) closes and unlinks the endpoint.
 
 ## Screenshot
 

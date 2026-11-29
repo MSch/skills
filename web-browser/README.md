@@ -1,17 +1,19 @@
 # Web Browser Skill
 
-Zero-dependency Node.js browser automation skill for AI agents. Communicates
-with Chrome over `--remote-debugging-pipe` (no loopback debug port) via a
-socket-activated per-user daemon.
+Minimal Node.js browser automation skill for AI agents. Communicates with Chrome
+over `--remote-debugging-pipe` (no loopback debug port) via a socket-activated
+per-user daemon, and can multiplex session-scoped virtual CDP Unix sockets
+(`agent-web cdp-endpoint`) for external CDP clients.
 
 ## Install
 
-Requires Node.js (22+) and `google-chrome-stable`, `google-chrome`, `chromium`,
-or `chromium-browser` in `PATH` (or set `BROWSER_BIN`).
+Requires Node.js (22+), `pnpm`, and `google-chrome-stable`, `google-chrome`,
+`chromium`, or `chromium-browser` in `PATH` (or set `BROWSER_BIN`).
 
 From this directory:
 
 ```bash
+pnpm install
 systemctl --user link "$PWD/systemd/agent-web-browser.socket" "$PWD/systemd/agent-web-browser.service"
 systemctl --user enable --now agent-web-browser.socket
 ```

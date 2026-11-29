@@ -11,6 +11,7 @@ export class CDP {
     this.id = 0;
     this.callbacks = new Map();
     this.eventHandlers = new Map();
+    this.anyHandlers = new Set();
     this._buffer = Buffer.alloc(0);
 
     readStream.on("data", (chunk) => {
@@ -121,14 +122,29 @@ export class CDP {
     }
   }
 
+  onAny(handler) {
+    this.anyHandlers.add(handler);
+    return () => this.anyHandlers.delete(handler);
+  }
+
   emit(method, params, sessionId) {
     const handlers = this.eventHandlers.get(method);
-    if (!handlers || handlers.size === 0) return;
-    for (const handler of [...handlers]) {
-      try {
-        handler(params, sessionId);
-      } catch {
-        // Ignore handler errors to keep CDP session alive.
+    if (handlers && handlers.size > 0) {
+      for (const handler of [...handlers]) {
+        try {
+          handler(params, sessionId);
+        } catch {
+          // Ignore handler errors to keep CDP session alive.
+        }
+      }
+    }
+    if (this.anyHandlers.size > 0 && !method.startsWith("CDP.")) {
+      for (const handler of [...this.anyHandlers]) {
+        try {
+          handler(method, params, sessionId);
+        } catch {
+          // Ignore handler errors to keep CDP session alive.
+        }
       }
     }
   }

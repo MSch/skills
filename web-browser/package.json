@@ -3,5 +3,8 @@
   "packageManager": "pnpm@12.23.0",
   "bin": {
     "agent-web": "./bin/agent-web"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
   }
 }

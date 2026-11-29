@@ -42,6 +42,7 @@ function usage() {
   console.log("  cdp <Domain.method> [json-params]");
   console.log("  cdp browser <Domain.method> [json-params]");
   console.log("  cdp target <targetId> <Domain.method> [json-params]");
+  console.log("  cdp-endpoint [--json|--close]");
   console.log("  screenshot [path] [--full-page]");
   console.log("  close");
   console.log("  close-session");
@@ -206,6 +207,7 @@ async function main() {
     );
     console.log(`transport: ${status.transport || "pipe"}`);
     if (status.chromePid) console.log(`chromePid: ${status.chromePid}`);
+    if (status.cdpClients > 0) console.log(`cdpClients: ${status.cdpClients}`);
     console.log(`profile: ${status.profileDir}`);
     console.log(`session: ${status.sessionId}`);
     console.log("");
@@ -543,6 +545,29 @@ async function main() {
       { timeout: 30000 },
     );
     console.log(JSON.stringify(result.result, null, 2));
+    return;
+  }
+
+  if (command === "cdp-endpoint") {
+    const { positionals, flags, tab } = parseCommandArgs(args, {
+      boolFlags: ["--json", "--close"],
+      leadingTab,
+    });
+    selectedTab = tab;
+    if (positionals.length > 0) {
+      throw new Error(`Unexpected argument: ${positionals[0]}`);
+    }
+    if (flags["--json"] && flags["--close"]) {
+      throw new Error("--json and --close cannot be combined");
+    }
+    const result = await callDaemon("cdpEndpoint", { close: Boolean(flags["--close"]) }, { timeout: 30000 });
+    if (flags["--close"]) {
+      console.log(result.closed ? "✓ Closed virtual CDP endpoint" : "○ No virtual CDP endpoint active");
+    } else if (flags["--json"]) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(result.socketPath);
+    }
     return;
   }
 

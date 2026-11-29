@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createChromeManager } from "../lib/chrome-launcher.js";
+import { createCdpMux } from "../lib/cdp-mux.js";
 import { createSessionStore } from "../lib/session-store.js";
 import { createRpcHandler } from "../lib/rpc-handlers.js";
 
@@ -16,6 +17,11 @@ const HEADLESS = process.env.AGENT_WEB_HEADLESS === "1";
 const HOME = process.env.HOME || homedir();
 const CACHE_ROOT = join(HOME, ".cache", "agent-web");
 const PROFILE_DIR = process.env.AGENT_WEB_PROFILE_DIR || join(CACHE_ROOT, "profile");
+const SOCKET_DIR = process.env.AGENT_WEB_SOCKET
+  ? dirname(process.env.AGENT_WEB_SOCKET)
+  : process.env.XDG_RUNTIME_DIR
+    ? join(process.env.XDG_RUNTIME_DIR, "agent-web")
+    : join(CACHE_ROOT, "run");
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 const SOCKET_READ_TIMEOUT_MS = 30000;
 
@@ -28,6 +34,7 @@ const sessionStore = createSessionStore({
   onSessionIdle: async (sessionId) => {
     if (shuttingDown) return;
     if (sessionStore.inFlightCount(sessionId) > 0) return;
+    cdpMux.closeEndpoint(sessionId);
     const cdp = chromeManager.existing();
     const closed = await sessionStore.closeGroupTargets(
       cdp,
@@ -35,7 +42,11 @@ const sessionStore = createSessionStore({
       `idle for ${IDLE_TIMEOUT_MS}ms`,
     );
     log(`session ${sessionId} idle for ${IDLE_TIMEOUT_MS}ms; closed ${closed} target(s)`);
-    if (sessionStore.listClients().length === 0 && inFlightRequests === 0) {
+    if (
+      sessionStore.listClients().length === 0 &&
+      inFlightRequests === 0 &&
+      cdpMux.activeClientCount() === 0
+    ) {
       log("no active sessions remaining; exiting");
       shutdown();
     }
@@ -53,7 +64,14 @@ const chromeManager = createChromeManager({
   onTargetDestroyed: (params) => sessionStore.onTargetDestroyed(params),
   log,
 });
-const handleRequest = createRpcHandler({ chromeManager, sessionStore, log });
+const cdpMux = createCdpMux({
+  chromeManager,
+  sessionStore,
+  socketDir: SOCKET_DIR,
+  onActivityChange: armIdleTimer,
+  log,
+});
+const handleRequest = createRpcHandler({ chromeManager, sessionStore, cdpMux, log });
 
 function ensureDir(path) {
   if (!existsSync(path)) mkdirSync(path, { recursive: true });
@@ -68,7 +86,7 @@ function clearIdleTimer() {
 
 function armIdleTimer() {
   clearIdleTimer();
-  if (shuttingDown || inFlightRequests > 0) return;
+  if (shuttingDown || inFlightRequests > 0 || cdpMux.activeClientCount() > 0) return;
   if (sessionStore.listClients().length > 0) return;
   if (!Number.isFinite(IDLE_TIMEOUT_MS) || IDLE_TIMEOUT_MS <= 0) return;
   idleTimer = setTimeout(() => {
@@ -82,6 +100,7 @@ function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   clearIdleTimer();
+  cdpMux.closeAll();
   sessionStore.clear();
   chromeManager.kill();
   server.close(() => process.exit(0));

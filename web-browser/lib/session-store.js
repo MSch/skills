@@ -66,6 +66,8 @@ export function createSessionStore({
     for (const group of groups.values()) {
       clearSessionTimer(group);
       group.targets.clear();
+      group.childTargets.clear();
+      group.browserContexts.clear();
       group.tabStates.clear();
       group.activeTargetId = null;
     }
@@ -77,6 +79,8 @@ export function createSessionStore({
       groups.set(sessionId, {
         id: sessionId,
         targets: new Set(),
+        childTargets: new Set(),
+        browserContexts: new Set(),
         activeTargetId: null,
         tabStates: new Map(),
         idleTimer: null,
@@ -110,29 +114,82 @@ export function createSessionStore({
     tabState.refContext = null;
   }
 
+  function registerTarget(group, targetId, { isPage = true, activate = true } = {}) {
+    targetOwners.set(targetId, group.id);
+    if (isPage) {
+      group.targets.add(targetId);
+      if (activate) group.activeTargetId = targetId;
+    } else {
+      group.childTargets.add(targetId);
+    }
+  }
+
+  function ownsTarget(sessionId, targetId) {
+    if (!targetId) return false;
+    const group = groups.get(sessionId);
+    if (!group) return false;
+    return group.targets.has(targetId) || group.childTargets.has(targetId);
+  }
+
+  function ownerOfTarget(targetId) {
+    return targetOwners.get(targetId) || null;
+  }
+
+  function filterTargetInfos(sessionId, targetInfos) {
+    const group = groups.get(sessionId);
+    if (!group || !Array.isArray(targetInfos)) return [];
+    return targetInfos.filter((info) => {
+      if (group.targets.has(info.targetId) || group.childTargets.has(info.targetId)) return true;
+      if (info.openerId && (group.targets.has(info.openerId) || group.childTargets.has(info.openerId))) {
+        return true;
+      }
+      if (info.browserContextId && group.browserContexts.has(info.browserContextId)) {
+        return true;
+      }
+      return false;
+    });
+  }
+
   function onTargetCreated(params) {
     const info = params.targetInfo;
-    if (info?.type === "page" && info.openerId && targetOwners.has(info.openerId)) {
+    if (!info?.targetId) return null;
+    if (info.openerId && targetOwners.has(info.openerId)) {
       const groupId = targetOwners.get(info.openerId);
-      targetOwners.set(info.targetId, groupId);
       const group = getGroup(groupId);
-      group.targets.add(info.targetId);
-      group.activeTargetId = info.targetId;
+      registerTarget(group, info.targetId, {
+        isPage: info.type === "page",
+        activate: info.type === "page",
+      });
+      return groupId;
     }
+    if (info.browserContextId) {
+      for (const group of groups.values()) {
+        if (group.browserContexts.has(info.browserContextId)) {
+          registerTarget(group, info.targetId, {
+            isPage: info.type === "page",
+            activate: info.type === "page",
+          });
+          return group.id;
+        }
+      }
+    }
+    return targetOwners.get(info.targetId) || null;
   }
 
   function onTargetDestroyed(params) {
     const targetId = params.targetId;
     const groupId = targetOwners.get(targetId);
-    if (!groupId) return;
+    if (!groupId) return null;
     targetOwners.delete(targetId);
     const group = groups.get(groupId);
-    if (!group) return;
+    if (!group) return groupId;
     group.targets.delete(targetId);
+    group.childTargets.delete(targetId);
     group.tabStates.delete(targetId);
     if (group.activeTargetId === targetId) {
       group.activeTargetId = Array.from(group.targets).at(-1) || null;
     }
+    return groupId;
   }
 
   async function closeStartupTabs(cdp, startupTargetIds) {
@@ -147,11 +204,9 @@ export function createSessionStore({
     }
   }
 
-  async function createTab(cdp, group, url = "about:blank", startupTargetIds = []) {
-    const { targetId } = await cdp.send("Target.createTarget", { url }, null, 15000);
-    targetOwners.set(targetId, group.id);
-    group.targets.add(targetId);
-    group.activeTargetId = targetId;
+  async function createTab(cdp, group, url = "about:blank", startupTargetIds = [], extraParams = {}) {
+    const { targetId } = await cdp.send("Target.createTarget", { url, ...extraParams }, null, 15000);
+    registerTarget(group, targetId, { isPage: true, activate: true });
     if (startupTargetIds.length > 0) {
       await closeStartupTabs(cdp, startupTargetIds);
     }
@@ -175,6 +230,7 @@ export function createSessionStore({
   function removeTarget(group, targetId) {
     targetOwners.delete(targetId);
     group.targets.delete(targetId);
+    group.childTargets.delete(targetId);
     group.tabStates.delete(targetId);
     if (group.activeTargetId === targetId) {
       group.activeTargetId = Array.from(group.targets).at(-1) || null;
@@ -187,24 +243,35 @@ export function createSessionStore({
 
     clearSessionTimer(group);
     const targetIds = Array.from(group.targets);
-    for (const targetId of targetIds) targetOwners.delete(targetId);
+    const childIds = Array.from(group.childTargets);
+    const contextIds = Array.from(group.browserContexts);
+    for (const targetId of [...targetIds, ...childIds]) targetOwners.delete(targetId);
     group.targets.clear();
+    group.childTargets.clear();
+    group.browserContexts.clear();
     group.tabStates.clear();
     group.activeTargetId = null;
     groups.delete(groupId);
 
-    if (targetIds.length === 0 || !cdp?.isOpen()) return targetIds.length;
+    if (!cdp?.isOpen()) return targetIds.length;
     log(`closing ${targetIds.length} target(s) for ${groupId}: ${reason}`);
 
-    await Promise.allSettled(
-      targetIds.map(async (targetId) => {
+    await Promise.allSettled([
+      ...targetIds.map(async (targetId) => {
         try {
           await cdp.send("Target.closeTarget", { targetId }, null, 10000);
         } catch (e) {
           log("failed to close target", targetId, e.message);
         }
       }),
-    );
+      ...contextIds.map(async (browserContextId) => {
+        try {
+          await cdp.send("Target.disposeBrowserContext", { browserContextId }, null, 10000);
+        } catch (e) {
+          log("failed to dispose browser context", browserContextId, e.message);
+        }
+      }),
+    ]);
     return targetIds.length;
   }
 
@@ -225,6 +292,10 @@ export function createSessionStore({
     peekGroup,
     getTabState,
     resetTabRefs,
+    registerTarget,
+    ownsTarget,
+    ownerOfTarget,
+    filterTargetInfos,
     onTargetCreated,
     onTargetDestroyed,
     closeStartupTabs,
