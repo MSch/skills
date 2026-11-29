@@ -83,7 +83,7 @@ export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
       );
     }
     return {
-      sessionId: codexThreadId,
+      sessionId: `codex:${codexThreadId}`,
       owner: {
         type: "codex",
         threadId: codexThreadId,
@@ -93,7 +93,7 @@ export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
   }
 
   const claudeSessionId = env.CLAUDE_CODE_SESSION_ID?.trim();
-  if (claudeSessionId) return { sessionId: claudeSessionId, owner: null };
+  if (claudeSessionId) return { sessionId: `claude:${claudeSessionId}`, owner: null };
 
   const antigravityConversationId = env.ANTIGRAVITY_CONVERSATION_ID?.trim();
   if (antigravityConversationId) {
@@ -105,7 +105,7 @@ export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
       );
     }
     return {
-      sessionId: antigravityConversationId,
+      sessionId: `antigravity:${antigravityConversationId}`,
       owner: {
         type: "antigravity",
         conversationId: antigravityConversationId,
@@ -161,7 +161,7 @@ export function resolveSessionContext(env = process.env, proc = DEFAULT_PROC) {
     }
 
     return {
-      sessionId: `tmux-scope:${scopeMatch[1]}`,
+      sessionId: `tmux:${scopeMatch[1]}`,
       owner: paneRoot,
     };
   }

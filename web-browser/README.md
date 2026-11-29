@@ -27,20 +27,21 @@ is in `PATH` (or `node` directly otherwise).
 Commands resolve a browser session ID automatically from the first non-empty
 source in this order:
 
-1. `AGENT_WEB_SESSION_ID` (explicit override)
-2. `CODEX_THREAD_ID` (Codex; requires `$CODEX_HOME/app-server-control/app-server-control.sock`,
-   polled every 30s via `thread/read` to track `active`/`idle` status and
-   `updatedAt`, and close tabs immediately when a thread is unloaded, archived,
-   deleted, or the app-server exits)
-3. `CLAUDE_CODE_SESSION_ID` (Claude Code)
-4. `ANTIGRAVITY_CONVERSATION_ID` (Antigravity; requires `ANTIGRAVITY_LS_ADDRESS`
-   and `ANTIGRAVITY_CSRF_TOKEN`, polled every 30s via `GetConversation` to keep
+1. `AGENT_WEB_SESSION_ID` (explicit override, used as-is)
+2. `CODEX_THREAD_ID` (Codex, scoped as `codex:<threadId>`; requires
+   `$CODEX_HOME/app-server-control/app-server-control.sock`, polled every 30s
+   via `thread/read` to track `active`/`idle` status and `updatedAt`, and close
+   tabs immediately when a thread is unloaded, archived, deleted, or the
+   app-server exits)
+3. `CLAUDE_CODE_SESSION_ID` (Claude Code, scoped as `claude:<sessionId>`)
+4. `ANTIGRAVITY_CONVERSATION_ID` (Antigravity, scoped as
+   `antigravity:<conversationId>`; requires `ANTIGRAVITY_LS_ADDRESS` and
+   `ANTIGRAVITY_CSRF_TOKEN`, polled every 30s via `GetConversation` to keep
    running/recently-updated conversations alive and close tabs immediately on
    archive, deletion, or server exit)
 5. tmux pane systemd scope (`TMUX` + `TMUX_PANE` + `tmux-spawn-<uuid>.scope`
-   in `/proc/self/cgroup`, scoped as `tmux-scope:<uuid>` and watched via
-   `pidfd` on the pane root process so closing the pane immediately closes its
-   tabs)
+   in `/proc/self/cgroup`, scoped as `tmux:<uuid>` and watched via `pidfd` on
+   the pane root process so closing the pane immediately closes its tabs)
 
 Tabs and snapshot refs are scoped to that session ID. Outside a supported agent
 or tmux pane, export `AGENT_WEB_SESSION_ID` first, and call `close-session`

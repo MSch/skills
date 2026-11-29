@@ -118,7 +118,7 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
       fakeProc,
     ),
     {
-      sessionId: `tmux-scope:${scopeUuid}`,
+      sessionId: `tmux:${scopeUuid}`,
       owner: { type: "pid", pid: 300, startTime: "3000" },
     },
   );
@@ -138,7 +138,7 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
       { ...fakeProc, pathExists: () => true },
     ),
     {
-      sessionId: "codex-thread-1",
+      sessionId: "codex:codex-thread-1",
       owner: {
         type: "codex",
         threadId: "codex-thread-1",
@@ -159,7 +159,7 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
       ANTIGRAVITY_CSRF_TOKEN: "tok-123",
     }),
     {
-      sessionId: "ag-conv-1",
+      sessionId: "antigravity:ag-conv-1",
       owner: {
         type: "antigravity",
         conversationId: "ag-conv-1",
@@ -211,7 +211,7 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
       },
       { selfPid: 500, readCgroup: () => null, readStat: () => null },
     ),
-    "ag-conv-1",
+    "antigravity:ag-conv-1",
   );
   assert.equal(
     resolveSessionId({
@@ -220,7 +220,7 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
       ANTIGRAVITY_CSRF_TOKEN: "tok-123",
       CLAUDE_CODE_SESSION_ID: "claude-sess-1",
     }),
-    "claude-sess-1",
+    "claude:claude-sess-1",
   );
   assert.equal(
     resolveSessionId(
@@ -231,7 +231,7 @@ test("resolveSessionContext honors precedence and strictly asserts tmux scope + 
       },
       { ...fakeProc, pathExists: () => true },
     ),
-    "codex-thread-1",
+    "codex:codex-thread-1",
   );
   assert.equal(
     resolveSessionId({
@@ -310,11 +310,11 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
     await writeFile(join(fakeCodexHome, "app-server-control", "app-server-control.sock"), "");
     assert.match(
       await cliWithEnv({ CODEX_THREAD_ID: "codex-1", CODEX_HOME: fakeCodexHome }, "status"),
-      /session: codex-1/,
+      /session: codex:codex-1/,
     );
     assert.match(
       await cliWithEnv({ CLAUDE_CODE_SESSION_ID: "claude-1" }, "status"),
-      /session: claude-1/,
+      /session: claude:claude-1/,
     );
     assert.match(
       await cliWithEnv(
@@ -325,7 +325,7 @@ test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab r
         },
         "status",
       ),
-      /session: ag-1/,
+      /session: antigravity:ag-1/,
     );
     await assert.rejects(
       cliWithEnv({ TMUX: "/tmp/tmux-1000/default,9999,0", TMUX_PANE: "%4" }, "status"),
@@ -534,7 +534,7 @@ test("Codex liveness probe tracks active/idle status, updatedAt, unload, delete,
           await new Promise((resolve) => setTimeout(resolve, 250));
           await b("status");
         }
-        assert.match(await b("daemon-status"), /\bcodex-active\b/);
+        assert.match(await b("daemon-status"), /codex:codex-active\b/);
 
         // 2. Switching to idle + bumping updatedAt (Unix seconds) extends deadline, then expires.
         threads.set("codex-active", {
@@ -551,8 +551,8 @@ test("Codex liveness probe tracks active/idle status, updatedAt, unload, delete,
         });
         await new Promise((resolve) => setTimeout(resolve, 700));
         await b("status");
-        assert.match(await b("daemon-status"), /\bcodex-active\b/, "updatedAt should have extended deadline");
-        assert.ok(await waitUntilGone(b, "codex-active"), "idle Codex session should expire once updatedAt ages out");
+        assert.match(await b("daemon-status"), /codex:codex-active\b/, "updatedAt should have extended deadline");
+        assert.ok(await waitUntilGone(b, "codex:codex-active"), "idle Codex session should expire once updatedAt ages out");
 
         // 3. status=notLoaded (unloaded/archived) closes the session and its tab immediately.
         threads.set("codex-unloaded", {
@@ -568,7 +568,7 @@ test("Codex liveness probe tracks active/idle status, updatedAt, unload, delete,
           status: { type: "notLoaded" },
           updatedAt: Math.floor(Date.now() / 1000),
         });
-        assert.ok(await waitUntilGone(b, "codex-unloaded"), "notLoaded Codex thread should close promptly");
+        assert.ok(await waitUntilGone(b, "codex:codex-unloaded"), "notLoaded Codex thread should close promptly");
         const targetsAfterUnload = JSON.parse(await b("cdp", "browser", "Target.getTargets"));
         assert.ok(
           !targetsAfterUnload.targetInfos.some((t) => t.targetId === unloadedTab),
@@ -584,7 +584,7 @@ test("Codex liveness probe tracks active/idle status, updatedAt, unload, delete,
         await cliWithEnv(codexEnv("codex-deleted"), "nav", url);
         await cliWithEnv(codexEnv("codex-deleted"), "wait", "#email", "--state", "visible");
         threads.delete("codex-deleted");
-        assert.ok(await waitUntilGone(b, "codex-deleted"), "deleted Codex thread should close promptly");
+        assert.ok(await waitUntilGone(b, "codex:codex-deleted"), "deleted Codex thread should close promptly");
 
         // 5. Server exit / missing control socket closes the session immediately.
         threads.set("codex-lost-server", {
@@ -597,7 +597,7 @@ test("Codex liveness probe tracks active/idle status, updatedAt, unload, delete,
         mockWss.close();
         await new Promise((resolve) => mockServer.close(resolve));
         await rm(controlSock, { force: true });
-        assert.ok(await waitUntilGone(b, "codex-lost-server"), "unreachable Codex server should close session");
+        assert.ok(await waitUntilGone(b, "codex:codex-lost-server"), "unreachable Codex server should close session");
       } finally {
         mockWss?.close();
         if (mockServer?.listening) await new Promise((resolve) => mockServer.close(resolve));
@@ -669,7 +669,7 @@ test("Antigravity liveness probe tracks runState, updateTime, archive, delete, a
           await new Promise((resolve) => setTimeout(resolve, 140));
           await b("status"); // keep B alive too
         }
-        assert.match(await b("daemon-status"), /\bag-running\b/);
+        assert.match(await b("daemon-status"), /antigravity:ag-running\b/);
 
         // 2. Switching to IDLE + bumping updateTime shifts expiry to updateTime + 450ms.
         conversations.set("ag-running", {
@@ -686,8 +686,8 @@ test("Antigravity liveness probe tracks runState, updateTime, archive, delete, a
         });
         await new Promise((resolve) => setTimeout(resolve, 250));
         await b("status");
-        assert.match(await b("daemon-status"), /\bag-running\b/, "updateTime should have extended deadline");
-        assert.ok(await waitUntilGone(b, "ag-running"), "idle Antigravity session should expire once updateTime ages out");
+        assert.match(await b("daemon-status"), /antigravity:ag-running\b/, "updateTime should have extended deadline");
+        assert.ok(await waitUntilGone(b, "antigravity:ag-running"), "idle Antigravity session should expire once updateTime ages out");
 
         // 3. Archiving closes the session immediately on the next poll (even while idle timeout hasn't elapsed).
         conversations.set("ag-archived", {
@@ -703,7 +703,7 @@ test("Antigravity liveness probe tracks runState, updateTime, archive, delete, a
           annotations: { archived: true },
           state: { runState: "RUN_STATE_IDLE", updateTime: new Date().toISOString() },
         });
-        assert.ok(await waitUntilGone(b, "ag-archived"), "archived conversation should close promptly");
+        assert.ok(await waitUntilGone(b, "antigravity:ag-archived"), "archived conversation should close promptly");
         const targetsAfterArchive = JSON.parse(await b("cdp", "browser", "Target.getTargets"));
         assert.ok(
           !targetsAfterArchive.targetInfos.some((t) => t.targetId === archivedTab),
@@ -719,7 +719,7 @@ test("Antigravity liveness probe tracks runState, updateTime, archive, delete, a
         await cliWithEnv(agEnv("ag-deleted"), "nav", url);
         await cliWithEnv(agEnv("ag-deleted"), "wait", "#email", "--state", "visible");
         conversations.delete("ag-deleted");
-        assert.ok(await waitUntilGone(b, "ag-deleted"), "deleted conversation (404) should close promptly");
+        assert.ok(await waitUntilGone(b, "antigravity:ag-deleted"), "deleted conversation (404) should close promptly");
 
         // 5. Server exit (ECONNREFUSED) closes the session on the next poll.
         conversations.set("ag-lost-ls", {
@@ -730,7 +730,7 @@ test("Antigravity liveness probe tracks runState, updateTime, archive, delete, a
         await cliWithEnv(agEnv("ag-lost-ls"), "nav", url);
         await cliWithEnv(agEnv("ag-lost-ls"), "wait", "#email", "--state", "visible");
         await new Promise((resolve) => mockLs.close(resolve));
-        assert.ok(await waitUntilGone(b, "ag-lost-ls"), "unreachable Antigravity server should close session");
+        assert.ok(await waitUntilGone(b, "antigravity:ag-lost-ls"), "unreachable Antigravity server should close session");
       },
       { extraEnv: { AGENT_WEB_IDLE_TIMEOUT_MS: "450", AGENT_WEB_LIVENESS_POLL_MS: "60" } },
     );
@@ -758,13 +758,13 @@ test("pidfd owner exit closes that session's tabs immediately without affecting 
         { url },
         {
           socketPath,
-          sessionId: "tmux-scope:test-pidfd-owner",
+          sessionId: "tmux:test-pidfd-owner",
           owner: { type: "pid", pid: ownerStat.pid, startTime: ownerStat.startTime },
         },
       );
       const tabOwned = navResult.targetId;
       assert.ok(tabOwned && tabOwned !== tabB);
-      assert.match(await b("daemon-status"), /tmux-scope:test-pidfd-owner/);
+      assert.match(await b("daemon-status"), /tmux:test-pidfd-owner/);
 
       ownerProc.kill("SIGTERM");
       await ownerExit;
@@ -773,7 +773,7 @@ test("pidfd owner exit closes that session's tabs immediately without affecting 
       let cleanedUp = false;
       for (let i = 0; i < 40; i++) {
         const status = await b("daemon-status");
-        if (!status.includes("tmux-scope:test-pidfd-owner")) {
+        if (!status.includes("tmux:test-pidfd-owner")) {
           cleanedUp = true;
           break;
         }
