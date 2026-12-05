@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { join } from "node:path";
@@ -15,7 +15,8 @@ import {
   resolveSessionId,
 } from "../lib/daemon-rpc.js";
 import { readProcStat } from "../lib/pidfd-watch.js";
-import { buildSnapshot } from "../lib/snapshot.js";
+import { buildSnapshot, buildSnapshotWithStructure } from "../lib/snapshot.js";
+import { summarizeUsageResult } from "../lib/usage-log.js";
 import { keyDescription } from "../lib/interactions.js";
 import { PICK_SCRIPT } from "../lib/page-scripts.js";
 import { withBrowser } from "./browser-fixture.js";
@@ -88,6 +89,50 @@ test("buildSnapshot formats header, values, and AX states", () => {
       '@e4 button "Save" [disabled, collapsed]',
     ].join("\n"),
   );
+});
+
+test("snapshot analytics masks names and values and cuts off descendants below depth 4", () => {
+  const tabState = { refs: new Map(), nextRef: 1, refContext: null };
+  const axNodes = Array.from({ length: 7 }, (_, index) => ({
+    nodeId: String(index),
+    backendDOMNodeId: index + 10,
+    childIds: index < 6 ? [String(index + 1)] : [],
+    role: { value: index === 2 ? "textbox" : "group" },
+    name: { value: `private-name-${index}` },
+    ...(index === 2 && {
+      value: { value: "private-value" },
+      properties: [{ name: "required", value: { value: true } }],
+    }),
+  }));
+  const { text, structure } = buildSnapshotWithStructure(axNodes, tabState);
+  assert.match(text, /@e7 group "private-name-6"/);
+  assert.match(text, /value="private-value"/);
+  assert.equal(structure.maxDepth, 4);
+  assert.equal(structure.omitted, 2);
+  assert.deepEqual(structure.nodes.map(({ ref, depth }) => [ref, depth]), [
+    ["@e1", 0], ["@e2", 1], ["@e3", 2], ["@e4", 3], ["@e5", 4],
+  ]);
+  assert.deepEqual(structure.nodes[2], {
+    ref: "@e3", role: "textbox", depth: 2, states: ["required"], name: "<…>", value: "<…>",
+  });
+  assert.doesNotMatch(JSON.stringify(structure), /private-/);
+});
+
+test("CDP analytics keeps only top-level return keys known for the called method", () => {
+  const result = {
+    result: {
+      result: { type: "string", value: "private-value" },
+      cssContentSize: { width: 100, height: 100 },
+      exceptionDetails: { text: "private-error" },
+      "private-key": "private-value",
+    },
+  };
+  assert.deepEqual(summarizeUsageResult("rawCdp", result, { method: "Runtime.evaluate" }), {
+    type: "object", keys: ["result", "exceptionDetails"], exception: true,
+  });
+  assert.deepEqual(summarizeUsageResult("rawCdp", result, { method: "Unknown.method" }), {
+    type: "object", keys: [],
+  });
 });
 
 test("resolveSessionContext honors precedence and strictly asserts tmux scope + pane root", () => {
@@ -280,6 +325,106 @@ test("cold-start concurrent nav across two threads preserves both tabs", { timeo
     assert.match(await a("status"), /tabs: 1/);
     assert.match(await b("status"), /tabs: 1/);
   });
+});
+
+test("usage log preserves CLI spelling, selector shape, tab, and redacted results", async () => {
+  await withBrowser(`<label id="private-label"><input class="private-class" type="email" name="private-name"
+    aria-label="private-field" value="private-default@example.test" required></label>`,
+    async ({ a, cliWithEnv, url, temp }) => {
+      await a("nav", `${url}?token=private-query`);
+      const tabId = /\* \d+: ([a-f\d]{32})/i.exec(await a("list-tabs"))?.[1];
+      assert.ok(tabId);
+      await a("open", url, "--new");
+      const newTabId = /\* \d+: ([a-f\d]{32})/i.exec(await a("list-tabs"))?.[1];
+      assert.ok(newTabId);
+      assert.notEqual(newTabId, tabId);
+
+      const snapshot = await a("--tab", tabId, "snapshot", "--forms");
+      const snapshotRef = /^(@e\d+) textbox "private-field" value="private-default@example.test" \[required\]$/m.exec(snapshot)?.[1];
+      assert.ok(snapshotRef, snapshot);
+      const selector = '#private-label > input.private-class[type="email"][name="private-name"]:not(.private-hidden)';
+      await a("--tab", tabId, "fill", selector, "--", "--private-value");
+      await assert.rejects(a("--tab", tabId, "get", "value", "#private-missing"), /No element matches selector/);
+      assert.equal(await a("--tab", tabId, "get", "value", selector), "--private-value");
+      await a("eval", "document.title = 'private-script'");
+      await a("cdp", "target", tabId, "Runtime.evaluate", '{"expression":"private-payload","silent":true}');
+      await assert.rejects(a("wait", "#private-missing", "--state", "attached", "--timeout", "0"));
+      await assert.rejects(a("snapshot", "--private-option", "private-surplus"));
+      await assert.rejects(a("private-command", "private-extra"));
+      await assert.rejects(cliWithEnv({ AGENT_WEB_SOCKET: join(temp, "missing.sock"), AGENT_WEB_SESSION_ID: "another-session" },
+        "open", "https://private-user:private-password@private-subdomain.example.co.uk:4040/private-path?private-query#private-fragment"));
+
+      const logPath = join(temp, "state", "agent-web", "usage.jsonl");
+      assert.equal((await stat(logPath)).mode & 0o777, 0o600);
+      const log = await readFile(logPath, "utf8");
+      assert.doesNotMatch(log, /private-/);
+      const entries = log.trimEnd().split("\n").map(JSON.parse);
+      assert.deepEqual(entries.map(({ ts, ...entry }) => {
+        assert.ok(Number.isFinite(Date.parse(ts)));
+        return entry;
+      }), [
+        { command: "nav", argv: ["nav", "<host>"], sessionId: "test-a", tabId, ok: true, result: { newTab: false } },
+        {
+          command: "list-tabs", argv: ["list-tabs"], sessionId: "test-a", tabId: null, ok: true,
+          result: { tabCount: 1, activeTabId: tabId },
+        },
+        {
+          command: "open", argv: ["open", "<host>", "--new"], sessionId: "test-a", tabId: newTabId, ok: true,
+          result: { newTab: true },
+        },
+        {
+          command: "list-tabs", argv: ["list-tabs"], sessionId: "test-a", tabId: null, ok: true,
+          result: { tabCount: 2, activeTabId: newTabId },
+        },
+        {
+          command: "snapshot", argv: ["--tab", tabId, "snapshot", "--forms"], sessionId: "test-a", tabId, ok: true,
+          result: {
+            type: "string", bytes: Buffer.byteLength(snapshot),
+            structure: {
+              maxDepth: 4, omitted: 0,
+              nodes: [{ ref: snapshotRef, role: "textbox", depth: 0, states: ["required"], name: "<…>", value: "<…>" }],
+            },
+          },
+        },
+        {
+          command: "fill",
+          argv: ["--tab", tabId, "fill", '#<id> > input.<class>[type="email"][name="<…>"]:not(.<class>)', "--", "<…>"],
+          sessionId: "test-a", tabId, ok: true, result: null,
+        },
+        {
+          command: "get", argv: ["--tab", tabId, "get", "value", "#<id>"], sessionId: "test-a", tabId, ok: false,
+          result: { error: "no_match" },
+        },
+        {
+          command: "get", argv: ["--tab", tabId, "get", "value", '#<id> > input.<class>[type="email"][name="<…>"]:not(.<class>)'],
+          sessionId: "test-a", tabId, ok: true, result: { type: "string", bytes: 15 },
+        },
+        {
+          command: "eval", argv: ["eval", "<…>"], sessionId: "test-a", tabId: newTabId, ok: true,
+          result: { type: "string", bytes: 14 },
+        },
+        {
+          command: "cdp", argv: ["cdp", "target", tabId, "Runtime.evaluate", "<…>"], sessionId: "test-a", tabId, ok: true,
+          result: { type: "object", keys: ["result", "exceptionDetails"], exception: true },
+        },
+        {
+          command: "wait", argv: ["wait", "#<id>", "--state", "attached", "--timeout", "0"],
+          sessionId: "test-a", tabId: newTabId, ok: false, result: { error: "timeout" },
+        },
+        {
+          command: "snapshot", argv: ["snapshot", "<…>", "<…>"], sessionId: "test-a", tabId: null, ok: false,
+          result: { error: "invalid_arguments" },
+        },
+        {
+          command: null, argv: ["<…>", "<…>"], sessionId: "test-a", tabId: null, ok: false,
+          result: { error: "unknown_command" },
+        },
+        {
+          command: "open", argv: ["open", "example.co.uk"], sessionId: "another-session", tabId: null, ok: false,
+          result: { error: "daemon_unavailable" },
+        },
+      ]);
+    });
 });
 
 test("enriched snapshots, new primitives, dialogs, CLI parsing, and switch-tab ref preservation", { timeout: 90000 }, async () => {

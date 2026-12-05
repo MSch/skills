@@ -42,6 +42,7 @@ export async function withBrowser(fixture, run, { extraEnv = {} } = {}) {
   const port = await listen(http);
   const env = {
     ...process.env,
+    XDG_STATE_HOME: join(temp, "state"),
     AGENT_WEB_SOCKET: join(temp, "browser.sock"),
     AGENT_WEB_PROFILE_DIR: join(temp, "profile"),
     AGENT_WEB_IDLE_TIMEOUT_MS: "0",

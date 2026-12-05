@@ -169,6 +169,7 @@ function handleSocket(socket) {
 
     let request;
     let requestSessionId = null;
+    const metadata = { tabId: null };
     inFlightRequests++;
     clearIdleTimer();
     try {
@@ -178,14 +179,14 @@ function handleSocket(socket) {
         requestSessionId = request.sessionId.trim();
         sessionStore.beginRequest(requestSessionId);
       }
-      const result = await handleRequest(request);
+      const result = await handleRequest(request, metadata);
       if (!socket.writableEnded) {
-        socket.end(`${JSON.stringify({ id: request.id, ok: true, result })}\n`);
+        socket.end(`${JSON.stringify({ id: request.id, ok: true, result, ...metadata })}\n`);
       }
     } catch (e) {
       if (!socket.writableEnded) {
         socket.end(
-          `${JSON.stringify({ id: request?.id ?? null, ok: false, error: e.message })}\n`,
+          `${JSON.stringify({ id: request?.id ?? null, ok: false, error: e.message, ...metadata })}\n`,
         );
       }
     } finally {

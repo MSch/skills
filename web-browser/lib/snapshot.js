@@ -50,6 +50,7 @@ const VALUE_ROLES = new Set([
 ]);
 
 const MAX_VALUE_LENGTH = 120;
+const MAX_SNAPSHOT_LOG_DEPTH = 4;
 
 export function axValue(value) {
   if (!value || typeof value !== "object") return null;
@@ -131,15 +132,16 @@ function truncateValue(value) {
   return `${value.slice(0, MAX_VALUE_LENGTH - 1)}…`;
 }
 
+function showsValue(entry) {
+  return entry.value !== "" && (entry.value !== entry.name || VALUE_ROLES.has(entry.role.toLowerCase()));
+}
+
 export function formatSnapshotLine(entry, depth) {
   const parts = [`${"  ".repeat(depth)}${entry.ref}`, entry.role];
   if (entry.name) {
     parts.push(JSON.stringify(entry.name));
   }
-  if (
-    entry.value !== "" &&
-    (entry.value !== entry.name || VALUE_ROLES.has(entry.role.toLowerCase()))
-  ) {
+  if (showsValue(entry)) {
     parts.push(`value=${JSON.stringify(truncateValue(entry.value))}`);
   }
   if (entry.states && entry.states.length > 0) {
@@ -300,7 +302,7 @@ export function findRef(tabState, { role, name }) {
   return null;
 }
 
-export function buildSnapshot(axNodes, tabState, filters = {}) {
+export function buildSnapshot(axNodes, tabState, filters = {}, onVisibleEntry) {
   const byId = new Map(axNodes.map((node) => [node.nodeId, node]));
   const childIds = new Set();
   for (const node of axNodes) {
@@ -395,6 +397,7 @@ export function buildSnapshot(axNodes, tabState, filters = {}) {
       if (selected.has(ancestor)) depth++;
       ancestor = ancestor.parent;
     }
+    onVisibleEntry?.(entry, depth);
     return formatSnapshotLine(entry, depth);
   });
 
@@ -406,4 +409,24 @@ export function buildSnapshot(axNodes, tabState, filters = {}) {
   }
 
   return lines.join("\n");
+}
+
+export function buildSnapshotWithStructure(axNodes, tabState, filters) {
+  const nodes = [];
+  let omitted = 0;
+  const text = buildSnapshot(axNodes, tabState, filters, (entry, depth) => {
+    if (depth > MAX_SNAPSHOT_LOG_DEPTH) {
+      omitted++;
+      return;
+    }
+    nodes.push({
+      ref: entry.ref,
+      role: entry.role,
+      depth,
+      states: entry.states,
+      ...(entry.name && { name: "<…>" }),
+      ...(showsValue(entry) && { value: "<…>" }),
+    });
+  });
+  return { text, structure: { maxDepth: MAX_SNAPSHOT_LOG_DEPTH, nodes, omitted } };
 }

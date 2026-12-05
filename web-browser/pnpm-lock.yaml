@@ -188,12 +188,21 @@ importers:
       '@mozilla/readability':
         specifier: 0.6.0
         version: 0.6.0
+      css-what:
+        specifier: ^8.0.0
+        version: 8.0.0
+      devtools-protocol:
+        specifier: ^0.0.1762403
+        version: 0.0.1762403
       linkedom:
         specifier: ^0.18.15
         version: 0.18.15
       sanitize-html:
         specifier: ^2.18.2
         version: 2.18.2
+      tldts:
+        specifier: ^7.6.4
+        version: 7.6.4
       turndown:
         specifier: ^7.2.5
         version: 7.2.5
@@ -228,6 +237,9 @@ packages:
 
   dayjs@1.11.23:
     resolution: {integrity: sha512-QDTCU0M0MxR3hQfnlDJfwekQiaanm1ubOD231u73WBckQ/fsamwRLiE2GBz6D3a/xF1NgfiDLJjXBa1hYOYTtQ==}
+
+  devtools-protocol@0.0.1762403:
+    resolution: {integrity: sha512-9LTRDULEjm88+8tMoQfb0Wq4o7CozBLEVYfIavFLU3d/DPalFgzGiw8v1WK+TJXcer1jEN1rdlq/ZpCMUxf+EA==}
 
   dom-serializer@2.0.0:
     resolution: {integrity: sha512-wIkAryiqt/nV5EQKqQpo3SToSOV9J0DnbJqwK7Wv/Trc92zIAYZ4FlMu+JPFW1DfGFt81ZTCGgDEabffXeLyJg==}
@@ -327,6 +339,13 @@ packages:
     resolution: {integrity: sha512-J7ZjMvHd9O1fcT/5V09QWaaSl2BbWx3F6O08spde82Namf9UB0GxRVIPiNbVsdKkoizHiSpTodo3vp2bAy91MA==}
     engines: {node: '>=6.0.0'}
 
+  tldts-core@7.6.4:
+    resolution: {integrity: sha512-QywQ9lgQyZMuc3NVlqmuxHOhlwirSdvgD/vDLvX8dZYcYgy1cdri5rY/TXDHcF4J3VBSdJLcJNIJI6zGJ7jE+w==}
+
+  tldts@7.6.4:
+    resolution: {integrity: sha512-wp+ZdvQyov404xynNcjbXoJyeGM28W/aCwMmry/rJ+Y0SsObukJYkWwuxWGbNpIjeqMaEbNUtXPNtPPfI5cTFA==}
+    hasBin: true
+
   turndown@7.2.5:
     resolution: {integrity: sha512-EKZvCCFHh8sWttpAMs10U6niZFJ2cpz8LkCPlylxoG4JcHF50J7EHnnBW3AY1qXtUMu7kDjCp7dnggB1sIbqEQ==}
     engines: {node: '>=18', npm: '>=9'}
@@ -367,6 +386,8 @@ snapshots:
   cssomnom@0.1.12: {}
 
   dayjs@1.11.23: {}
+
+  devtools-protocol@0.0.1762403: {}
 
   dom-serializer@2.0.0:
     dependencies:
@@ -468,6 +489,12 @@ snapshots:
       postcss: 8.5.34
 
   source-map-js@1.2.4: {}
+
+  tldts-core@7.6.4: {}
+
+  tldts@7.6.4:
+    dependencies:
+      tldts-core: 7.6.4
 
   turndown@7.2.5:
     dependencies:

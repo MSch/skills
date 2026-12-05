@@ -200,6 +200,7 @@ export function callDaemon(method, params = {}, options = {}) {
         return;
       }
 
+      if (typeof response.tabId === "string") options.onTabId?.(response.tabId);
       if (!response.ok) {
         reject(new Error(response.error || `daemon RPC failed: ${method}`));
         return;

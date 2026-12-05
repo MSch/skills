@@ -9,8 +9,11 @@
   },
   "dependencies": {
     "@mozilla/readability": "0.6.0",
+    "css-what": "^8.0.0",
+    "devtools-protocol": "^0.0.1762403",
     "linkedom": "^0.18.15",
     "sanitize-html": "^2.18.2",
+    "tldts": "^7.6.4",
     "turndown": "^7.2.5",
     "ws": "^8.23.1"
   }

@@ -25,6 +25,7 @@ import {
 import { assertCodexOwnerEndpoint } from "./session-liveness.js";
 import {
   buildSnapshot,
+  buildSnapshotWithStructure,
   ensureRefsCurrent,
   findRef,
   refInfo,
@@ -226,7 +227,7 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
     }
   }
 
-  return async function handleRequest(request) {
+  return async function handleRequest(request, metadata) {
     const rawSessionId = request.sessionId;
     if (typeof rawSessionId !== "string" || !rawSessionId.trim()) {
       throw new Error("sessionId is required");
@@ -301,6 +302,7 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
       }
       const cdp = chromeManager.existing();
       if (!cdp) throw new Error("Browser is not running");
+      metadata.tabId = targetId;
       await cdp.send("Target.activateTarget", { targetId }, null, 10000);
       group.activeTargetId = targetId;
       return { targetId };
@@ -313,6 +315,7 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
       const targetId =
         params.tab || (await sessionStore.getActiveTarget(cdp, group, { create: false }));
       if (!targetId) return { closed: false };
+      metadata.tabId = targetId;
       await cdp.send("Target.closeTarget", { targetId }, null, 10000);
       sessionStore.removeTarget(group, targetId);
       return { closed: true };
@@ -352,6 +355,7 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
           (await sessionStore.getActiveTarget(cdp, owner, {
             consumeStartupTargets: chromeManager.consumeStartupTargets,
           }));
+      metadata.tabId = targetId;
       if (cdpMux && (params.newTab || owner.targets.size > hadTargets)) {
         void cdpMux.announceTargetId(cdp, owner.id, targetId);
       }
@@ -408,6 +412,7 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
       (await sessionStore.getActiveTarget(cdp, owner, {
         consumeStartupTargets: chromeManager.consumeStartupTargets,
       }));
+    metadata.tabId = targetId;
     const tabState = sessionStore.getTabState(owner, targetId);
     const makeResolve = (sessionId, locator = params.locator) => () =>
       objectIdForLocator(cdp, sessionId, tabState, targetId, locator);
@@ -548,7 +553,7 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
     }
 
     if (request.method === "snapshot") {
-      const text = await withSession(cdp, targetId, tabState, async (sessionId) => {
+      return withSession(cdp, targetId, tabState, async (sessionId) => {
         const refContext = await ensureRefsCurrent(
           cdp,
           sessionId,
@@ -563,7 +568,7 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
           cdp.send("Accessibility.getFullAXTree", {}, sessionId, 20000),
           cdp.send("Target.getTargetInfo", { targetId }, null, 10000),
         ]);
-        return buildSnapshot(nodes, tabState, {
+        const filters = {
           ...params,
           refContext,
           withinBackendDOMNodeId,
@@ -571,9 +576,11 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
             title: targetInfo?.title || "",
             url: targetInfo?.url || refContext.url || "",
           },
-        });
+        };
+        return params.includeStructure === true
+          ? buildSnapshotWithStructure(nodes, tabState, filters)
+          : { text: buildSnapshot(nodes, tabState, filters) };
       });
-      return { text };
     }
 
     if (request.method === "read") {

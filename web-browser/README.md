@@ -56,6 +56,40 @@ Verify:
 AGENT_WEB_SESSION_ID=test ./bin/agent-web daemon-status
 ```
 
+## Usage analytics
+
+Each CLI invocation appends a JSON line to
+`${XDG_STATE_HOME:-$HOME/.local/state}/agent-web/usage.jsonl`. Records include the
+start time (`ts`), exact `command` spelling, redacted `argv` in the original
+order, resolved `sessionId`, actual `tabId`, command outcome (`ok`), and a
+redacted `result` summary. IDs are recorded verbatim when available.
+Invocations without a resolved session or target tab use `null` for the
+corresponding field.
+
+A failed selector lookup records `{"error":"no_match"}`. A successful `get`
+that returns text records its type and UTF-8 byte count, such as
+`{"type":"string","bytes":13}`. Other results can include a returned element
+ref, a tab count, or the number of files uploaded. A successful command with
+no additional result data uses `null`.
+
+Snapshot summaries include `structure.nodes` in display order, with each
+node's ref, role, depth, states, and placeholders for displayed names and
+values. Depth starts at `0` and the log includes depths through `4`.
+`structure.omitted` counts the deeper nodes from the printed snapshot.
+CDP summaries include `keys`, the top-level response keys defined for the
+called method and present in the reply.
+
+Navigation URLs are reduced to their registrable domains. Selectors keep their
+structure, with placeholders for CSS IDs, classes, and free-form values. The log
+also masks JavaScript, form values, CDP payloads, and paths. Result summaries
+omit raw page content, output values, and error messages. A log write failure
+is reported on stderr and makes the CLI exit nonzero.
+
+```bash
+jq -c 'select(.sessionId == "my-session")' \
+  "${XDG_STATE_HOME:-$HOME/.local/state}/agent-web/usage.jsonl"
+```
+
 ## Test
 
 Run `node --test test/*.test.js` from this directory. Integration tests launch
