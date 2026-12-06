@@ -73,8 +73,8 @@ ref, a tab count, or the number of files uploaded. A successful command with
 no additional result data uses `null`.
 
 Snapshot summaries include `structure.nodes` in display order, with each
-node's ref, role, depth, states, and placeholders for displayed names and
-values. Depth starts at `0` and the log includes depths through `4`.
+node's ref, role, depth, states, and placeholders for displayed names, values,
+and link destinations. Depth starts at `0` and the log includes depths through `4`.
 `structure.omitted` counts the deeper nodes from the printed snapshot.
 CDP summaries include `keys`, the top-level response keys defined for the
 called method and present in the reply.

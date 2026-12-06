@@ -327,6 +327,46 @@ test("cold-start concurrent nav across two threads preserves both tabs", { timeo
   });
 });
 
+test("inspection waits on its selected tab and can show resolved link destinations", async () => {
+  const page = `<!doctype html><base href="https://example.test/docs/">
+    <main>
+      <a href="guide?token=private-href#intro">Guide</a>
+      <span role="link">Custom link</span>
+    </main>`;
+  await withBrowser((request) => request.url === "/" ? page : "<p>Other tab</p>", async ({ a, url, temp }) => {
+    await a("nav", url);
+    const [normal, ...otherLinks] = (await a("snapshot", "--links", "--wait-for", "main a")).split("\n").slice(1);
+    const ref = /^(@e\d+) link "Guide"$/.exec(normal)?.[1];
+    assert.ok(ref, normal);
+    assert.match(otherLinks[0], /^@e\d+ link "Custom link"$/);
+
+    const tabId = /\* \d+: ([a-f\d]{32})/i.exec(await a("list-tabs"))?.[1];
+    assert.ok(tabId);
+    await a("nav", `${url}other`, "--new-tab");
+    await assert.rejects(a("read", "--tab", tabId, "--wait-for", "#private-ready", "--timeout", "0"),
+      /Timed out after 0ms waiting for #private-ready to be visible/);
+    await a("eval", `setTimeout(() => {
+      document.querySelector("main").insertAdjacentHTML("beforeend",
+        '<p id="private-ready" hidden>Ready content</p>');
+    }, 350)`, "--tab", tabId);
+    const links = await a("snapshot", "--tab", tabId, "--wait-for", "#private-ready", "--state", "attached",
+      "--links", "--hrefs", "--limit", "1");
+    assert.equal(links.split("\n")[1], `${ref} link "Guide" href="https://example.test/docs/guide?token=private-href#intro"`);
+    assert.equal(links.split("\n").length, 2);
+
+    await a("eval", `setTimeout(() => { document.querySelector("#private-ready").hidden = false; }, 350)`, "--tab", tabId);
+    assert.match(await a("read", "--tab", tabId, "--wait-for", "#private-ready"), /Ready content/);
+    assert.match(await a("read", "--wait-for", "p"), /Other tab/);
+
+    const log = await readFile(join(temp, "state", "agent-web", "usage.jsonl"), "utf8");
+    assert.doesNotMatch(log, /private-/);
+    const entries = log.trimEnd().split("\n").map(JSON.parse);
+    const linkedSnapshot = entries.find((entry) => entry.argv.includes("--hrefs"));
+    assert.deepEqual(linkedSnapshot.result.structure.nodes,
+      [{ ref, role: "link", depth: 0, states: [], name: "<…>", href: "<…>" }]);
+  });
+});
+
 test("usage log preserves CLI spelling, selector shape, tab, and redacted results", async () => {
   await withBrowser(`<label id="private-label"><input class="private-class" type="email" name="private-name"
     aria-label="private-field" value="private-default@example.test" required></label>`,

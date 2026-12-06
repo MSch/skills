@@ -144,6 +144,9 @@ export function formatSnapshotLine(entry, depth) {
   if (showsValue(entry)) {
     parts.push(`value=${JSON.stringify(truncateValue(entry.value))}`);
   }
+  if (entry.href) {
+    parts.push(`href=${JSON.stringify(entry.href)}`);
+  }
   if (entry.states && entry.states.length > 0) {
     parts.push(`[${entry.states.join(", ")}]`);
   }
@@ -334,6 +337,9 @@ export function buildSnapshot(axNodes, tabState, filters = {}, onVisibleEntry) {
       const role = axValue(node.role) || "unknown";
       const name = collapseWhitespace(axValue(node.name));
       const value = collapseWhitespace(axValue(node.value));
+      const href = filters.includeHrefs && role.toLowerCase() === "link"
+        ? axValue(node.properties?.find(({ name }) => name === "url")?.value)
+        : null;
       const states = extractAxStates(node);
       const entry = {
         ref,
@@ -342,6 +348,7 @@ export function buildSnapshot(axNodes, tabState, filters = {}, onVisibleEntry) {
         role,
         name,
         value,
+        href,
         states,
         parent,
         children: [],
@@ -426,6 +433,7 @@ export function buildSnapshotWithStructure(axNodes, tabState, filters) {
       states: entry.states,
       ...(entry.name && { name: "<…>" }),
       ...(showsValue(entry) && { value: "<…>" }),
+      ...(entry.href && { href: "<…>" }),
     });
   });
   return { text, structure: { maxDepth: MAX_SNAPSHOT_LOG_DEPTH, nodes, omitted } };

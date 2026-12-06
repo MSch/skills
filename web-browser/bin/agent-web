@@ -26,6 +26,11 @@ import {
 
 const SCROLL_DIRECTIONS = new Set(["up", "down", "left", "right", "top", "bottom"]);
 const WAIT_STATES = ["visible", "hidden", "attached"];
+const INSPECT_WAIT_FLAGS = {
+  "--wait-for": redactLocator,
+  "--state": (value) => WAIT_STATES.includes(value) ? value : REDACTED,
+  "--timeout": redactInteger,
+};
 const rawArgs = process.argv.slice(2);
 const invocation = {
   ts: new Date().toISOString(),
@@ -77,8 +82,9 @@ function usage() {
   console.log("  open|nav <url> [--new-tab]");
   console.log("  snapshot [--role <role>] [--name <text>] [--text <text>] [--limit <n>]");
   console.log("           [--interactive|--headings|--links|--forms] [--context <n>]");
-  console.log("           [--within <ref|selector>]");
-  console.log("  read                       Extract page content as Markdown or plain text");
+  console.log("           [--within <ref|selector>] [--hrefs] [wait options]");
+  console.log("  read [wait options]        Extract page content as Markdown or plain text");
+  console.log("    wait options: --wait-for <ref|selector> [--state visible|hidden|attached] [--timeout <ms>]");
   console.log("  click <ref|selector>");
   console.log("  hover <ref|selector>");
   console.log("  fill <ref|selector> <value>");
@@ -174,6 +180,26 @@ function parsePositiveInteger(value, option) {
   const num = parseNonNegativeInteger(value, option);
   if (num <= 0) throw new Error(`${option} must be a positive integer`);
   return num;
+}
+
+function parseWaitTimeout(value) {
+  const timeout = value === undefined ? 10000 : parseNonNegativeInteger(value, "--timeout");
+  if (timeout > 300000) throw new Error("--timeout must be at most 300000ms");
+  return timeout;
+}
+
+function inspectionWait(flags) {
+  const locator = flags["--wait-for"];
+  if (locator === undefined) {
+    if (flags["--state"] !== undefined || flags["--timeout"] !== undefined) {
+      throw new Error("--state and --timeout require --wait-for");
+    }
+    return undefined;
+  }
+  if (!locator) throw new Error("--wait-for requires a selector or ref");
+  const state = flags["--state"] ?? "visible";
+  if (!WAIT_STATES.includes(state)) throw new Error("--state must be visible, hidden, or attached");
+  return { locator, state, timeout: parseWaitTimeout(flags["--timeout"]) };
 }
 
 /**
@@ -366,10 +392,11 @@ async function main() {
   if (command === "snapshot") {
     const { positionals, flags, tab } = parseArgs({
       valueFlags: {
+        ...INSPECT_WAIT_FLAGS,
         "--role": redactRole, "--name": () => REDACTED, "--text": () => REDACTED,
         "--limit": redactInteger, "--context": redactInteger, "--within": redactLocator,
       },
-      boolFlags: ["--interactive", "--headings", "--links", "--forms"],
+      boolFlags: ["--interactive", "--headings", "--links", "--forms", "--hrefs"],
     });
     selectedTab = tab;
     if (positionals.length > 0) {
@@ -388,18 +415,22 @@ async function main() {
     if (flags["--context"] !== undefined) params.context = parseNonNegativeInteger(flags["--context"], "--context");
     if (presets.length === 1) params.preset = presets[0].slice(2);
 
-    const result = await callDaemon("snapshot", { ...params, includeStructure: true }, { timeout: 30000 });
+    const waitFor = inspectionWait(flags);
+    const result = await callDaemon("snapshot", {
+      ...params, waitFor, includeHrefs: flags["--hrefs"], includeStructure: true,
+    }, { timeout: 30000 + (waitFor?.timeout ?? 0) });
     printValue(result.text);
     return;
   }
 
   if (command === "read") {
-    const { positionals, tab } = parseArgs();
+    const { positionals, flags, tab } = parseArgs({ valueFlags: INSPECT_WAIT_FLAGS });
     selectedTab = tab;
     if (positionals.length > 0) {
       throw new Error(`Unknown read argument: ${positionals[0]}`);
     }
-    const result = await callDaemon("read", {}, { timeout: 30000 });
+    const waitFor = inspectionWait(flags);
+    const result = await callDaemon("read", { waitFor }, { timeout: 30000 + (waitFor?.timeout ?? 0) });
     printValue(result.text);
     return;
   }
@@ -551,11 +582,7 @@ async function main() {
       throw new Error(`${command} requires a selector/ref or URL pattern`);
     }
     const subject = positionals[0];
-    const timeout =
-      flags["--timeout"] !== undefined
-        ? parseNonNegativeInteger(flags["--timeout"], "--timeout")
-        : 10000;
-    if (timeout > 300000) throw new Error("--timeout must be at most 300000ms");
+    const timeout = parseWaitTimeout(flags["--timeout"]);
     const state = flags["--state"];
     if (command === "wait" && !WAIT_STATES.includes(state)) {
       throw new Error("--state must be visible, hidden, or attached");

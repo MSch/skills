@@ -60,6 +60,40 @@ const TAB_METHODS = new Set([
 
 const SCROLL_DIRECTIONS = new Set(["up", "down", "left", "right", "top", "bottom"]);
 
+function waitTimeout(value) {
+  const timeout = value ?? 10000;
+  if (!Number.isInteger(timeout) || timeout < 0 || timeout > 300000) {
+    throw new Error("Timeout must be an integer between 0 and 300000ms");
+  }
+  return timeout;
+}
+
+async function waitForElement(cdp, sessionId, resolve, { locator, state, timeout }) {
+  if (typeof locator !== "string" || !locator) throw new Error("Selector or ref is required");
+  if (!["visible", "hidden", "attached"].includes(state)) {
+    throw new Error("State must be visible, hidden, or attached");
+  }
+  const check = state === "attached" ? function () { return this.isConnected; } : elementVisible;
+  await poll(
+    async () => {
+      let objectId;
+      let matches;
+      try {
+        objectId = await resolve();
+        matches = await elementCall(cdp, sessionId, objectId, check);
+      } catch (error) {
+        if (!isMissingElement(error)) throw error;
+        matches = false;
+      } finally {
+        await releaseObject(cdp, sessionId, objectId);
+      }
+      return state === "hidden" ? !matches : matches;
+    },
+    waitTimeout(timeout),
+    `${locator} to be ${state}`,
+  );
+}
+
 function formatEntryValue(value) {
   if (value !== null && typeof value === "object") {
     return JSON.stringify(value);
@@ -499,61 +533,51 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
       return { ok: true, files: resolvedFiles };
     }
 
-    if (request.method === "wait" || request.method === "waitUrl") {
-      const timeout = params.timeout ?? 10000;
-      if (!Number.isInteger(timeout) || timeout < 0 || timeout > 300000) {
-        throw new Error("Timeout must be an integer between 0 and 300000ms");
-      }
-      await withSession(cdp, targetId, tabState, async (sessionId) => {
-        if (request.method === "waitUrl") {
-          if (typeof params.pattern !== "string" || !params.pattern) {
-            throw new Error("URL pattern is required");
-          }
-          const escaped = params.pattern
-            .split("*")
-            .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-          const pattern = new RegExp(`^${escaped.join(".*")}$`);
-          await poll(
-            async () => {
-              const { targetInfo } = await cdp.send("Target.getTargetInfo", { targetId });
-              return pattern.test(targetInfo.url);
-            },
-            timeout,
-            `URL ${params.pattern}`,
-          );
-        } else {
-          if (!["visible", "hidden", "attached"].includes(params.state)) {
-            throw new Error("State must be visible, hidden, or attached");
-          }
-          const resolve = makeResolve(sessionId);
-          const checkElement = params.state === "attached"
-            ? function () { return this.isConnected; }
-            : elementVisible;
-          await poll(
-            async () => {
-              let objectId;
-              let matches;
-              try {
-                objectId = await resolve();
-                matches = await elementCall(cdp, sessionId, objectId, checkElement);
-              } catch (error) {
-                if (!isMissingElement(error)) throw error;
-                matches = false;
-              } finally {
-                await releaseObject(cdp, sessionId, objectId);
-              }
-              return params.state === "hidden" ? !matches : matches;
-            },
-            timeout,
-            `${params.locator} to be ${params.state}`,
-          );
+    if (request.method === "wait") {
+      await withSession(cdp, targetId, tabState, (sessionId) =>
+        waitForElement(cdp, sessionId, makeResolve(sessionId), params),
+      );
+      return { ok: true };
+    }
+
+    if (request.method === "waitUrl") {
+      const timeout = waitTimeout(params.timeout);
+      await withSession(cdp, targetId, tabState, async () => {
+        if (typeof params.pattern !== "string" || !params.pattern) {
+          throw new Error("URL pattern is required");
         }
+        const escaped = params.pattern
+          .split("*")
+          .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        const pattern = new RegExp(`^${escaped.join(".*")}$`);
+        await poll(
+          async () => {
+            const { targetInfo } = await cdp.send("Target.getTargetInfo", { targetId });
+            return pattern.test(targetInfo.url);
+          },
+          timeout,
+          `URL ${params.pattern}`,
+        );
       });
       return { ok: true };
     }
 
-    if (request.method === "snapshot") {
+    if (request.method === "snapshot" || request.method === "read") {
       return withSession(cdp, targetId, tabState, async (sessionId) => {
+        if (params.waitFor !== undefined) {
+          await waitForElement(cdp, sessionId, makeResolve(sessionId, params.waitFor.locator), params.waitFor);
+        }
+
+        if (request.method === "read") {
+          const { extractReadableText } = await import("./readability.js");
+          const page = await cdp.evaluate(sessionId, `({
+            html: document.documentElement.outerHTML,
+            baseURI: document.baseURI,
+            bodyText: document.body?.innerText ?? "",
+          })`);
+          return { text: extractReadableText(page) };
+        }
+
         const refContext = await ensureRefsCurrent(
           cdp,
           sessionId,
@@ -581,18 +605,6 @@ export function createRpcHandler({ chromeManager, sessionStore, cdpMux = null, l
           ? buildSnapshotWithStructure(nodes, tabState, filters)
           : { text: buildSnapshot(nodes, tabState, filters) };
       });
-    }
-
-    if (request.method === "read") {
-      const { extractReadableText } = await import("./readability.js");
-      const page = await withSession(cdp, targetId, tabState, (sessionId) =>
-        cdp.evaluate(sessionId, `({
-          html: document.documentElement.outerHTML,
-          baseURI: document.baseURI,
-          bodyText: document.body?.innerText ?? "",
-        })`),
-      );
-      return { text: extractReadableText(page) };
     }
 
     if (request.method === "get") {

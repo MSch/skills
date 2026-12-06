@@ -42,14 +42,15 @@ starts with `--`.
 
 `open` and `nav` are aliases: reuse the active tab, creating one if needed.
 `--new-tab` (alias `--new`) creates and selects a new tab. URLs without a scheme
-default to `https://`. Navigation does not wait for page readiness; use `wait`
-then `snapshot`.
+default to `https://`. Use `wait` after navigation or pass a readiness condition
+to `read` or `snapshot`.
 
 ## Read Page Content
 
 ```bash
 ./bin/agent-web read
 ./bin/agent-web read --tab <targetId>
+./bin/agent-web read --wait-for 'article h1'
 ```
 
 Use `read` when you need the page's main text. It extracts the article from
@@ -86,6 +87,7 @@ Snapshot output can be filtered when pages produce long accessibility trees:
 ./bin/agent-web snapshot --interactive
 ./bin/agent-web snapshot --headings
 ./bin/agent-web snapshot --links
+./bin/agent-web snapshot --links --hrefs
 ./bin/agent-web snapshot --forms
 ```
 
@@ -100,6 +102,9 @@ Preset filters are role groups (at most one per call):
 - `--headings`: headings.
 - `--links`: links.
 - `--forms`: buttons and form controls.
+
+`--hrefs` appends `href="..."` to displayed links with a destination reported
+by Chrome. Destinations are resolved against the page's base URL.
 
 Use `--context <n>` with a filter to include matching nodes plus up to `n`
 visible ancestor levels and `n` visible descendant levels:
@@ -167,6 +172,8 @@ It reuses cached snapshot refs; refresh `snapshot` after page changes.
 ./bin/agent-web wait ".spinner" --state hidden
 ./bin/agent-web wait "#data" --state attached
 ./bin/agent-web wait-url 'https://example.com/results*'
+./bin/agent-web snapshot --wait-for '#results' --interactive
+./bin/agent-web read --wait-for '.spinner' --state hidden --timeout 10000
 ```
 
 `press` focuses the element. Keys: letters/digits, Enter, Tab, Escape, Backspace,
@@ -189,6 +196,10 @@ also accepts a missing/detached element. Attached means the element is connected
 to the DOM, regardless of visibility. Prefer CSS selectors for elements that
 will appear/disappear; unknown/stale refs fail. `wait-url` matches the full URL
 with `*` wildcards; other characters are literal. Timeouts fail explicitly.
+
+`snapshot` and `read` accept `--wait-for <ref|selector>` to check a condition
+on the selected tab before inspecting it. The default `--state` is `visible`.
+They accept the same states and timeout as `wait`.
 
 ## Evaluate JavaScript
 
